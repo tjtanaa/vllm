@@ -72,6 +72,7 @@ from vllm.model_executor.models.utils import (
     is_pp_missing_parameter,
     make_layers,
     maybe_prefix,
+    spec_decode_needs_target_embed,
 )
 from vllm.models.kimi_k3.amd import (
     akr_attnres,
@@ -971,6 +972,8 @@ class KimiDecoderLayer(nn.Module):
 
 
 class KimiLinearModel(nn.Module, EagleModelMixin):
+    supports_aux_hidden_states_over_pp = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
@@ -979,7 +982,8 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
 
         self.vocab_size = config.vocab_size
 
-        if get_pp_group().is_first_rank:
+        # A last-stage DSpark draft shares the target embedding.
+        if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -1147,7 +1151,11 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
 
             if not get_pp_group().is_last_rank:
                 return IntermediateTensors(
-                    {"hidden_states": hidden_states, "residual": residual}
+                    {
+                        "hidden_states": hidden_states,
+                        "residual": residual,
+                        **self.pack_local_aux_hidden_states(aux_hidden_states),
+                    }
                 )
 
             # NOTE: the final norm is applied in compute_logits instead of here.
@@ -1193,7 +1201,11 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 akr_attnres.reduce(prefix_delta) if last_deferred else prefix_delta
             )
             return IntermediateTensors(
-                {"hidden_states": hidden_states, "residual": residual}
+                {
+                    "hidden_states": hidden_states,
+                    "residual": residual,
+                    **self.pack_local_aux_hidden_states(aux_hidden_states),
+                }
             )
 
         final_args = (
