@@ -288,7 +288,7 @@ def test_hybrid_transfer_draft_window_ignores_allocated_lookahead(
     remote_params = None
     for producer in (True, False):
         vconfig = VllmConfig(
-            cache_config=CacheConfig(block_size=16, mamba_cache_mode="align"),
+            cache_config=CacheConfig(block_size=16),
             kv_transfer_config=KVTransferConfig(
                 kv_connector="MoRIIOConnector",
                 kv_role="kv_producer" if producer else "kv_consumer",
