@@ -26,6 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     MoRIIOAgentMetadata,
     MoRIIOConnectorMetadata,
     MoRIIOConstants,
+    MoRIIOError,
     MoRIIOMode,
     resolve_host_ip,
     set_role,
@@ -52,7 +53,7 @@ from vllm.v1.kv_cache_interface import (
     compute_layer_kv_cache_shape_bytes,
 )
 
-from .utils import create_request, create_scheduler
+from ..utils import create_request, create_scheduler
 
 
 def _find_free_port() -> int:
@@ -144,10 +145,13 @@ def _setup_kv_transfer_request(
 def _write_consumer_scheduler_for_finished_request(tp_size: int = 2):
     scheduler = MoRIIOConnectorScheduler.__new__(MoRIIOConnectorScheduler)
     scheduler.is_producer = False
+    scheduler.kv_transfer_config = SimpleNamespace(kv_connector_extra_config={})
     scheduler.mode = MoRIIOMode.WRITE
     scheduler.tp_size = tp_size
     scheduler._has_mamba = False
     scheduler._reqs_need_recv = {}
+    scheduler.transfer_id_to_request_id = {}
+    scheduler._write_recvs_in_flight = {}
     scheduler.unmap_request_id = MagicMock()  # type: ignore[method-assign]
     return scheduler
 
@@ -167,6 +171,7 @@ def _write_producer_scheduler(block_size: int = 1) -> Any:
     scheduler._group_block_sizes = [block_size]
     scheduler.transfer_id_to_request_id = {}
     scheduler._reqs_need_recv = {}
+    scheduler._reqs_need_abort = {}
     scheduler._reqs_need_save = {}
     scheduler._reqs_need_pending_save = {}
     scheduler._req_kv_params = {}
@@ -325,12 +330,7 @@ def create_vllm_config(
         enable_chunked_prefill=enable_chunked_prefill,
         is_encoder_decoder=False,
     )
-    model_config = ModelConfig(
-        model=model,
-        trust_remote_code=True,
-        dtype="bfloat16",
-        seed=42,
-    )
+    model_config = ModelConfig(model=model, dtype="bfloat16", seed=42)
     # Cache config, optionally force APC
     cache_config = CacheConfig(
         block_size=block_size,
@@ -757,7 +757,7 @@ def test_moriio_handshake_returns_metadata(mock_parallel_groups):
 
 
 def test_resolve_host_ip_prefers_extra_config():
-    """An explicit ``host_ip`` in kv_connector_extra_config overrides get_ip()
+    """An explicit `host_ip` in kv_connector_extra_config overrides get_ip()
     (so an external router can advertise a routable/internal address); an
     absent or empty value falls back to get_ip()."""
     assert resolve_host_ip({"host_ip": "10.0.0.7"}) == "10.0.0.7"
@@ -1182,19 +1182,13 @@ def test_single_group_path_unchanged():
     assert scheduler.get_exchange_clipped_blocks(blocks) == blocks
 
 
-class _FakeSpecConfig(SimpleNamespace):
-    """Minimal speculative_config stand-in. Any drafter-capability probe
-    (use_dflash/use_eagle/use_dspark/uses_draft_model/...) defaults to False so
-    VllmConfig.num_lookahead_tokens resolves cleanly as upstream adds methods."""
-
-    def __getattr__(self, name: str):
-        if name.startswith(("use_", "uses_")):
-            return lambda *a, **k: False
-        raise AttributeError(name)
-
-
 def _fake_speculative_config(num_speculative_tokens: int = 1) -> SimpleNamespace:
-    return _FakeSpecConfig(num_speculative_tokens=num_speculative_tokens)
+    """Minimal speculative_config stand-in, enough for
+    VllmConfig.num_lookahead_tokens."""
+    return SimpleNamespace(
+        num_speculative_tokens=num_speculative_tokens,
+        speculator_config=SimpleNamespace(num_lookahead_tokens=num_speculative_tokens),
+    )
 
 
 def _spec_vllm_config() -> VllmConfig:
@@ -1282,3 +1276,138 @@ def test_worker_layer_to_group_routing(mock_parallel_groups):
             kv_cache_config=_make_hybrid_kv_cache_config(),
         )
     assert worker.layer_to_group == {"full0": 0, "sw0": 1}
+
+
+@pytest.mark.parametrize("read_mode", [False, True], ids=["write", "read"])
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+def test_worker_accepts_decode_context_parallelism(
+    mock_parallel_groups, monkeypatch, role, read_mode
+):
+    """Prefill and decode instances with the same DCP size start in either mode."""
+    # The test model has no attention backend with DCP; an MLA model's would.
+    monkeypatch.setattr(
+        "vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector."
+        "get_current_attn_backends",
+        lambda vllm_config: [SimpleNamespace(get_name=lambda: "ROCM_AITER_MLA")],
+    )
+    vllm_config = create_vllm_config(role=role, read_mode=read_mode)
+    vllm_config.parallel_config.decode_context_parallel_size = 2
+    assert vllm_config.kv_transfer_config is not None
+    vllm_config.kv_transfer_config.kv_connector_extra_config.update(
+        {
+            "http_port": _find_free_port(),
+            "handshake_port": _find_free_port(),
+            "notify_port": _find_free_port(),
+        }
+    )
+    with set_current_vllm_config(vllm_config):
+        worker = FakeMoRIIOConnectorWorker(vllm_config, "engine0", hand_shake_latency=0)
+    assert (worker.dcp_size, worker.cp_kv_cache_interleave_size) == (2, 1)
+
+
+def _pp_producer_config(pp_size: int, kv_cache_layout: str = "LBNHC") -> VllmConfig:
+    vllm_config = create_vllm_config(role="kv_producer")
+    vllm_config.parallel_config.pipeline_parallel_size = pp_size
+    vllm_config.cache_config.kv_cache_layout = kv_cache_layout
+    assert vllm_config.kv_transfer_config is not None
+    vllm_config.kv_transfer_config.kv_connector_extra_config.update(
+        {"http_port": 12346, "handshake_port": 12347, "notify_port": 12348}
+    )
+    return vllm_config
+
+
+@pytest.mark.parametrize("pp_rank", [0, 2])
+def test_pipeline_stage_has_its_own_engine_and_ports(mock_parallel_groups, pp_rank):
+    """Stages of a PP producer must not share ports or a MoRI engine name."""
+    vllm_config = _pp_producer_config(pp_size=4)
+    with (
+        set_current_vllm_config(vllm_config),
+        patch.multiple(
+            "vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common",
+            get_pipeline_model_parallel_rank=MagicMock(return_value=pp_rank),
+            # mock_parallel_groups reports a TP size of 0; each stage here is TP1.
+            get_tensor_model_parallel_world_size=MagicMock(return_value=1),
+        ),
+    ):
+        worker = FakeMoRIIOConnectorWorker(vllm_config, "engine0", hand_shake_latency=0)
+
+    # One TP rank per stage, so stage s sits at offset s.
+    assert worker.side_channel_port == 12347 + pp_rank
+    assert worker.notify_port == 12348 + pp_rank
+    assert worker.moriio_engine is not None
+    assert worker.moriio_engine.get_engine_desc().key.endswith(f":tp0:dp0:pp{pp_rank}")
+
+
+@pytest.mark.parametrize(
+    ("role", "read_mode"),
+    [("kv_consumer", False), ("kv_producer", True), ("kv_both", False)],
+)
+def test_pipeline_parallel_only_on_a_write_producer(role, read_mode):
+    vllm_config = create_vllm_config(role=role, read_mode=read_mode)
+    vllm_config.parallel_config.pipeline_parallel_size = 2
+    with (
+        set_current_vllm_config(vllm_config),
+        pytest.raises(NotImplementedError, match="pipeline_parallel_size > 1"),
+    ):
+        MoRIIOConnector(
+            vllm_config, KVConnectorRole.SCHEDULER, _make_test_kv_cache_config()
+        )
+
+
+def test_pipeline_parallel_producer_runs_on_one_node():
+    """The decode reaches every stage at the one host the instance advertises."""
+    vllm_config = create_vllm_config(role="kv_producer")
+    vllm_config.parallel_config.pipeline_parallel_size = 2
+    vllm_config.parallel_config.nnodes = 2
+    with (
+        set_current_vllm_config(vllm_config),
+        pytest.raises(NotImplementedError, match="one node"),
+    ):
+        MoRIIOConnector(
+            vllm_config, KVConnectorRole.SCHEDULER, _make_test_kv_cache_config()
+        )
+
+
+def test_pipeline_stage_with_block_outermost_layout_needs_peer_strides(
+    mock_parallel_groups,
+):
+    """A stage's packed block is smaller than the decode's, so it addresses the
+    decode's blocks by the stride the decode advertises, and refuses a peer
+    that does not advertise one."""
+    vllm_config = _pp_producer_config(pp_size=2, kv_cache_layout="BLHNC")
+    with (
+        set_current_vllm_config(vllm_config),
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common."
+            "get_pipeline_model_parallel_rank",
+            return_value=1,
+        ),
+    ):
+        worker = FakeMoRIIOConnectorWorker(vllm_config, "engine0", hand_shake_latency=0)
+    assert worker._block_stride_differs_from_peer
+    peer = SimpleNamespace(attention_block_strides={"layer": 4096})
+    assert worker._peer_block_stride("layer", peer) == 4096
+    with pytest.raises(MoRIIOError, match="needs the peer's block stride"):
+        worker._peer_block_stride("other", peer)
+
+
+def test_dcp1_producer_follows_the_peers_dcp_sharding():
+    """A DCP=1 producer cannot tell from its own specs which layers the decode
+    shards: a draft that runs without DCP under a DCP target is replicated
+    there, so it is written as plain blocks and is no non-MLA DCP layer."""
+    mla = SimpleNamespace(dcp_sharded=True)
+    draft = SimpleNamespace(dcp_sharded=True)
+    worker = SimpleNamespace(
+        layer_to_spec={"mla": mla, "draft": draft},
+        kv_caches={"mla": None, "draft": None},
+        _is_mla_cache_layer=lambda name: name == "mla",
+    )
+    worker._peer_shards_layer = lambda name, meta: (
+        MoRIIOConnectorWorker._peer_shards_layer(worker, name, meta)
+    )
+    old_peer = SimpleNamespace(dcp_replicated_layers=[])
+    new_peer = SimpleNamespace(dcp_replicated_layers=["draft"])
+    assert MoRIIOConnectorWorker._non_mla_dcp_layer(worker, old_peer) == "draft"
+    assert MoRIIOConnectorWorker._non_mla_dcp_layer(worker, new_peer) is None
+    assert worker._peer_shards_layer("mla", new_peer)
+    assert not worker._peer_shards_layer("draft", new_peer)

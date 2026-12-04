@@ -2,15 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Hardware-fair KV-read routing across MoRIIO heterogeneous P/D configs.
 
-Dependency-light (no GPU / ROCm / mori): builds bare ``MoRIIOConnectorWorker``
-instances via ``object.__new__`` and drives the REAL read-source routing
-decision (``_resolve_read_source`` / ``_next_flex_tp_rank``) directly -- no
+Dependency-light (no GPU / ROCm / mori): builds bare `MoRIIOConnectorWorker`
+instances via `object.__new__` and drives the REAL read-source routing
+decision (`_resolve_read_source` / `_next_flex_tp_rank`) directly -- no
 routing logic is re-implemented here, so a future change to those functions is
 what these tests exercise.
 
 Scope -- the CONNECTOR (decode-side) read routing. The connector never selects
-the prefill instance; the proxy does and hands the connector a ``remote_host`` +
-``remote_dp_rank`` per request. The connector's only fairness lever is WHICH
+the prefill instance; the proxy does and hands the connector a `remote_host` +
+`remote_dp_rank` per request. The connector's only fairness lever is WHICH
 prefill (dp, tp) rank each read targets, and the RFC's deployments collapse to
 three real connector behaviours:
 
@@ -21,7 +21,7 @@ three real connector behaviours:
 These assume the proxy delivers a FAIR request stream (each prefill instance +
 owner dp-rank an equal share) and verify the connector never re-introduces a
 bottleneck. That proxy contract is checked separately against the real
-``flat_interleaved_dp_route`` in the toy-proxy tests (PR #46115).
+`flat_interleaved_dp_route` in the toy-proxy tests (PR #46115).
 
 A node runs one of two modes (8 GPUs each):
   * TP8   -> (dp_size, tp_size) = (1, 8); MLA latent KV REPLICATED on all ranks.
@@ -46,7 +46,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector import
 MODE_DIMS = {"TP8": (1, 8), "DP8EP": (8, 1)}  # (dp_size, tp_size), 8 GPUs/node
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PDConfig:
     name: str
     p_mode: str
@@ -97,8 +97,8 @@ def make_decode_worker(*, world_size: int, tp_rank: int, dp_rank: int):
 def make_meta(*, p_tp: int, p_dp: int, remote_dp_rank: int, host: str = "phost0"):
     return ReqMeta(
         transfer_id="t",
-        local_block_ids=[1],
-        remote_block_ids=[2],
+        local_block_ids=[[1]],
+        remote_block_ids=[[2]],
         remote_host=host,
         remote_port=1234,
         remote_handshake_port=6301,
@@ -127,8 +127,8 @@ def build_decode_workers(cfg: PDConfig) -> list:
 def prefill_target_multiset(cfg: PDConfig, rounds: int) -> Counter:
     """Drive the REAL _resolve_read_source over a fair input stream; tally which
     prefill GPU each read targets. The only modelled assumption is the proxy
-    contract -- each owner dp-rank delivered equally (``for owner_dp in
-    range(p_dp)``); no proxy algorithm is reproduced."""
+    contract -- each owner dp-rank delivered equally (`for owner_dp in
+    range(p_dp)`); no proxy algorithm is reproduced."""
     workers = build_decode_workers(cfg)
     hits: Counter = Counter()
     for _ in range(rounds):
