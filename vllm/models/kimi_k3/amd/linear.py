@@ -1131,9 +1131,15 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
 
-        aux_hidden_states = self._maybe_add_hidden_state(
-            [], self.start_layer, hidden_states, residual
-        )
+        # Earlier PP stages' aux hidden states; the last stage prepends them.
+        remote_aux = self.collect_remote_aux_hidden_states(intermediate_tensors)
+        # A later stage's first input is the previous stage's last output, which
+        # that stage already recorded.
+        aux_hidden_states: list[torch.Tensor] = []
+        if get_pp_group().is_first_rank:
+            self._maybe_add_hidden_state(
+                aux_hidden_states, self.start_layer, hidden_states, residual
+            )
 
         if self.config.attn_res_block_size is None:
             for layer_idx, layer in enumerate(
@@ -1161,6 +1167,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
             # NOTE: the final norm is applied in compute_logits instead of here.
             if residual is not None:
                 hidden_states = hidden_states + residual
+            aux_hidden_states = remote_aux + aux_hidden_states
             if aux_hidden_states:
                 return hidden_states, aux_hidden_states
             return hidden_states
@@ -1239,6 +1246,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
             hidden_states = _apply_attn_res(*final_args, delta=prefix_delta)
         # NOTE: the final norm is applied in compute_logits instead of here
         # (unless akr_final.applied).
+        aux_hidden_states = remote_aux + aux_hidden_states
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
