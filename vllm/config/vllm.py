@@ -638,6 +638,15 @@ class VllmConfig:
         return 0
 
     @property
+    def num_scheduled_spec_tokens(self) -> int:
+        """Spec tokens scheduled per step: `num_speculative_tokens`, or 0 with
+        `SpeculativeConfig.prefill_context_kv_only`."""
+        speculative_config = self.speculative_config
+        if speculative_config is not None and speculative_config.prefill_context_kv_only:
+            return 0
+        return self.num_speculative_tokens
+
+    @property
     def num_lookahead_tokens(self) -> int:
         """KV slots to reserve past the tokens the target model is scheduled for.
 
@@ -649,7 +658,8 @@ class VllmConfig:
         scheduler and warmup cannot drift apart.
         """
         speculative_config = self.speculative_config
-        if speculative_config is None:
+        if speculative_config is None or speculative_config.prefill_context_kv_only:
+            # A context-K/V-only prefill instance schedules no drafts.
             return 0
         dspark_fill_in = speculative_config.use_dspark() and not getattr(
             speculative_config.draft_model_config.hf_config, "sample_from_anchor", True
@@ -2236,6 +2246,15 @@ class VllmConfig:
         # Resolve kv_offloading-derived connector name into kv_transfer_config
         # before the HMA check below, which inspects the connector class.
         self._post_init_kv_transfer_config()
+        if (
+            self.speculative_config is not None
+            and self.speculative_config.prefill_context_kv_only
+            and not (self.kv_transfer_config and self.kv_transfer_config.is_kv_producer)
+        ):
+            raise ValueError(
+                "prefill_context_kv_only is for a P/D prefill instance: it needs a "
+                "kv_transfer_config that produces KV (kv_producer or kv_both)."
+            )
         self._verify_aux_output_compatibility()
 
         # Hybrid KV cache manager (HMA) runtime rules:
