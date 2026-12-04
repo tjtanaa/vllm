@@ -2413,7 +2413,8 @@ class VllmConfig:
                     f" num_lookahead_tokens={self.num_lookahead_tokens}."
                 )
             spec = self.speculative_config
-            if spec.use_dflash() or spec.use_dspark():
+            # A context-K/V-only prefill drafts nothing, so it needs no query rows.
+            if (spec.use_dflash() or spec.use_dspark()) and self.num_lookahead_tokens:
                 max_num_active_seqs = (
                     self.scheduler_config.max_num_active_seqs
                     or self.scheduler_config.max_num_seqs
