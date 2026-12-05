@@ -218,6 +218,12 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             )
         self._bind_scheduler_namespace(UMBPNamespace(namespaces.pop()))
 
+    def set_xfer_handshake_metadata_pp_aware(
+        self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
+    ) -> None:
+        # Each report names its own pipeline stage.
+        self.set_xfer_handshake_metadata(dict(enumerate(metadata.values())))
+
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
