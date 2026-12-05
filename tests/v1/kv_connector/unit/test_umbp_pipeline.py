@@ -3,6 +3,8 @@
 """UMBP with pipeline parallelism: a KV cache group whose layers sit on some
 pipeline stages only (a drafter on the last stage) has objects there only."""
 
+from dataclasses import replace
+
 import torch
 
 from tests.v1.kv_connector.umbp_test_utils import (
@@ -22,6 +24,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     KVRegion,
     RankTopology,
     UMBPHandshakeMetadata,
+    UMBPNamespace,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.worker import (
     UMBPStoreConnectorWorker,
@@ -89,3 +92,22 @@ def test_scheduler_looks_a_group_up_only_on_its_stages(monkeypatch):
         )
     finally:
         scheduler.shutdown()
+
+
+def test_pipeline_stages_derive_one_namespace():
+    """Each stage sees only its own layers; the namespace must still agree."""
+    vllm_config = _vllm_config(
+        {"mode": "embedded"}, pipeline_parallel_size=2, world_size=2
+    )
+    first = _kv_cache_config()
+    last = replace(
+        first,
+        kv_cache_groups=[
+            replace(group, layer_names=[f"{name}.last" for name in group.layer_names])
+            for group in first.kv_cache_groups
+        ],
+    )
+
+    assert UMBPNamespace.from_vllm_config(
+        vllm_config, first
+    ) == UMBPNamespace.from_vllm_config(vllm_config, last)

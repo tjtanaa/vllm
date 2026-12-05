@@ -213,6 +213,18 @@ class UMBPNamespace:
         if speculative is not None:
             # Added only when set, so namespaces without a drafter are unchanged.
             fields["speculative"] = speculative
+        if parallel_config.pipeline_parallel_size > 1:
+            # Each stage sees only its own layers, but the stages must agree on
+            # one namespace; keys carry the stage and group. Fingerprint what
+            # every stage shares instead of the layers.
+            cache_config = vllm_config.cache_config
+            fields["groups"] = {
+                "cache_dtype": str(getattr(cache_config, "cache_dtype", None)),
+                "mamba_ssm_cache_dtype": str(
+                    getattr(cache_config, "mamba_ssm_cache_dtype", None)
+                ),
+                "num_groups": len(kv_cache_config.kv_cache_groups),
+            }
         payload = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
         return cls(hashlib.sha256(payload).hexdigest()[:32])
 
