@@ -110,10 +110,6 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         runtime_config = UMBPRuntimeConfig.from_vllm(
             vllm_config
         ).resolve_for_rank_count(topology.rank_count)
-        if topology.pp_size > 1:
-            raise NotImplementedError(
-                f"{runtime_config.mode} UMBP does not support pipeline parallelism"
-            )
         # A restored prefix skips the draft model's prefill too, so its KV must
         # come from the pool along with the target's.
         cacheable = set(kv_cache_config.prefix_cacheable_group_ids)
@@ -185,7 +181,11 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def get_handshake_metadata(self) -> UMBPHandshakeMetadata | None:
         if self.connector_worker is None or self._namespace is None:
             return None
-        return UMBPHandshakeMetadata(self._namespace.value)
+        return UMBPHandshakeMetadata(
+            self._namespace.value,
+            pp_rank=self._topology.pp_rank,
+            group_ids=self.connector_worker.local_group_ids or (),
+        )
 
     def set_xfer_handshake_metadata(
         self, metadata: dict[int, KVConnectorHandshakeMetadata]
@@ -203,6 +203,18 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError(
                 "UMBP workers must report exactly one namespace, got "
                 f"{sorted(namespaces)}"
+            )
+        if self._topology.pp_size > 1:
+            # A group's object exists only on the stages that hold its layers
+            # (e.g. a drafter on the last stage).
+            stages: dict[int, set[int]] = {}
+            for report in metadata.values():
+                if isinstance(report, UMBPHandshakeMetadata):
+                    for group_id in report.group_ids:
+                        stages.setdefault(group_id, set()).add(report.pp_rank)
+            assert self.connector_scheduler is not None
+            self.connector_scheduler.bind_group_stages(
+                {group_id: tuple(sorted(ranks)) for group_id, ranks in stages.items()}
             )
         self._bind_scheduler_namespace(UMBPNamespace(namespaces.pop()))
 

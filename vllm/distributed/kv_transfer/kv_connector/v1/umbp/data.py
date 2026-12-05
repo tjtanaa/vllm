@@ -60,6 +60,9 @@ class RankTopology:
     pcp_size: int = 1
     dcp_rank: int = 0
     dcp_size: int = 1
+    # With PP, the pipeline stages holding one KV cache group's layers; None
+    # means every stage. A group absent from a stage has no object there.
+    pp_ranks: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         for name in ("tp_size", "pp_size", "pcp_size", "dcp_size"):
@@ -73,6 +76,13 @@ class RankTopology:
         ):
             if rank < 0 or rank >= size:
                 raise ValueError(f"{name}={rank} is outside [0, {size})")
+        if self.pp_ranks is not None and (
+            not self.pp_ranks
+            or any(rank < 0 or rank >= self.pp_size for rank in self.pp_ranks)
+        ):
+            raise ValueError(
+                f"pp_ranks={self.pp_ranks} is not within [0, {self.pp_size})"
+            )
 
     @classmethod
     def from_vllm_config(cls, vllm_config: Any) -> RankTopology:
@@ -108,6 +118,12 @@ class RankTopology:
         return len(self.all_namespaces())
 
     def all_namespaces(self) -> tuple[tuple[int, int, int, int], ...]:
+        if self.pp_ranks is not None:
+            return tuple(
+                namespace
+                for namespace in replace(self, pp_ranks=None).all_namespaces()
+                if namespace[3] in self.pp_ranks
+            )
         if self.dcp_size > 1:
             if self.tp_size % self.dcp_size:
                 raise ValueError("dcp_size must divide tp_size")
@@ -206,6 +222,9 @@ class UMBPHandshakeMetadata(KVConnectorHandshakeMetadata):
     """Namespace a worker derived, reported to the scheduler at startup."""
 
     namespace: str
+    # The reporting worker's pipeline stage and the KV cache groups it holds.
+    pp_rank: int = 0
+    group_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
