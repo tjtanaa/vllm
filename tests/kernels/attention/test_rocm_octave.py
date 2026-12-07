@@ -165,8 +165,7 @@ def _kernel_scratch(elf: bytes, target: str, keep: str) -> dict[str, int]:
 def test_kernels_have_no_scratch():
     """A spill to scratch has produced NaN output on gfx11, and it only shows
     up per target and compiler, so check the Octave kernels of every built
-    target that ROCM_OCTAVE runs on. Other targets of a multi-arch build carry
-    them unused."""
+    target."""
     import vllm._C
 
     data = Path(vllm._C.__file__).read_bytes()
@@ -183,12 +182,9 @@ def test_kernels_have_no_scratch():
             if not target.startswith("hip"):
                 continue
             arch = target.split("--")[-1].split(":")[0]
-            if arch.startswith("gfx11") or arch == "gfx942":
-                keep = "octave"
-            elif arch.startswith("gfx12"):
-                keep = "octave_rdna4"
-            else:
-                continue
+            # gfx12 runs the RDNA4 library; the portable kernels it also
+            # carries are never launched there.
+            keep = "octave_rdna4" if arch.startswith("gfx12") else "octave"
             elf = data[pos + off : pos + off + size]
             scratch.update(_kernel_scratch(elf, target, keep))
         pos = data.find(magic, pos + 1)
