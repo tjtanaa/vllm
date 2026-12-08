@@ -135,13 +135,13 @@ def head_supported(lm_head, logits_processor) -> bool:
 def _rows_for_target(vllm_config) -> int:
     spec = vllm_config.speculative_config
     k = 0 if spec is None else spec.num_speculative_tokens
-    return min(MAX_ROWS, vllm_config.scheduler_config.max_num_seqs * (k + 1))
+    return vllm_config.scheduler_config.max_num_seqs * (k + 1)
 
 
 def _rows_for_draft(vllm_config) -> int:
     spec = vllm_config.speculative_config
     k = 0 if spec is None else spec.num_speculative_tokens
-    return min(MAX_ROWS, vllm_config.scheduler_config.max_num_seqs * max(k, 1))
+    return vllm_config.scheduler_config.max_num_seqs * max(k, 1)
 
 
 def _buffers_for(kind: str) -> int:
@@ -166,6 +166,15 @@ def setup(kind: str, lm_head, logits_processor, vllm_config) -> bool:
         else _rows_for_draft(vllm_config)
     )
     rows = max(rows, 8)
+    # A step can carry max_num_seqs x (k + 1) rows; past the receive buffers the sharded
+    # owner path would overflow them, so the whole head stays on the stock path.
+    if akr_nonlayer.blocked(
+        "LMHEAD",
+        None
+        if rows <= MAX_ROWS
+        else f"{kind} lm_head: {rows} rows a step (the exchange holds {MAX_ROWS})",
+    ):
+        return False
     g = akr_nonlayer.tp_group()
     w = lm_head.weight
     lib = _lib()
