@@ -4387,16 +4387,7 @@ class MoRIIOConnectorWorker:
         memory descriptor. It grows by reallocation; sessions are rebuilt."""
         staging = getattr(self, "_staging", None)
         if staging is None or staging.numel() < nbytes:
-            extra = self.kv_transfer_config.kv_connector_extra_config
-            size = max(
-                nbytes,
-                int(
-                    extra.get(
-                        "pack_staging_bytes",
-                        MoRIIOConstants.DEFAULT_PACK_STAGING_BYTES,
-                    )
-                ),
-            )
+            size = max(nbytes, self._pack_staging_cap())
             device = next(iter(self.kv_caches.values())).device
             staging = torch.empty(size, dtype=torch.uint8, device=device)
             assert self.moriio_engine is not None
@@ -4446,6 +4437,37 @@ class MoRIIOConnectorWorker:
         if not writes:
             return []
         staged = [self._stage(w) for w in writes]
+        # Bounded groups keep the staging and relay buffers at the configured
+        # size: sized to a whole batch, they grow to the largest batch ever seen
+        # on this GPU and, for relays, on every other GPU of the node.
+        cap = self._pack_staging_cap()
+        written: list[int] = []
+        group: list[int] = []
+        group_bytes = 0
+        for i, (_, _, nbytes, _, _, _) in enumerate(staged):
+            if group and group_bytes + nbytes > cap:
+                written += self._write_staged_group(
+                    [writes[j] for j in group], [staged[j] for j in group]
+                )
+                group, group_bytes = [], 0
+            group.append(i)
+            group_bytes += nbytes
+        written += self._write_staged_group(
+            [writes[j] for j in group], [staged[j] for j in group]
+        )
+        return written
+
+    def _pack_staging_cap(self) -> int:
+        extra = self.kv_transfer_config.kv_connector_extra_config
+        return int(
+            extra.get("pack_staging_bytes", MoRIIOConstants.DEFAULT_PACK_STAGING_BYTES)
+        )
+
+    def _write_staged_group(
+        self, writes: "list[StagedWrite]", staged: list
+    ) -> list[int]:
+        """`write_staged` for writes whose staged bytes fit one staging buffer
+        (or a single write larger than it)."""
         offsets = np.cumsum([0] + [nbytes for _, _, nbytes, _, _, _ in staged])
         staging, _ = self._pack_staging(max(int(offsets[-1]), 1))
         relay_bytes: dict[int, int] = defaultdict(int)
@@ -4598,7 +4620,8 @@ class MoRIIOConnectorWorker:
         entry = relays.get(device)
         if entry is None or entry[0].numel() < nbytes:
             assert self.moriio_engine is not None
-            buffer = torch.empty(nbytes, dtype=torch.uint8, device=f"cuda:{device}")
+            size = max(nbytes, self._pack_staging_cap())
+            buffer = torch.empty(size, dtype=torch.uint8, device=f"cuda:{device}")
             desc = self.moriio_engine.register_torch_tensor(buffer)
             entry = (buffer, desc, {})
             relays[device] = entry
