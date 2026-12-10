@@ -709,14 +709,7 @@ def test_write_failed_is_reported_as_failed_recving_on_owning_rank():
             wrapper._handle_structured_message(
                 {"type": "write_failed", "transfer_id": tid}
             )
-    worker = SimpleNamespace(
-        mode=MoRIIOMode.WRITE,
-        is_producer=False,
-        moriio_wrapper=wrapper,
-        transfer_id_to_request_id={"tA": "req-1"},
-        _unmatched_write_failures=OrderedDict(),
-        get_finished=lambda: (set(), set()),
-    )
+    worker = _write_consumer(wrapper, {"tA": "req-1"})
 
     results = MoRIIOConnectorWorker.get_transfer_results(worker)
 
@@ -724,6 +717,117 @@ def test_write_failed_is_reported_as_failed_recving_on_owning_rank():
     assert results.failed_recving == {"req-1"}
     assert wrapper.pop_finished_write_req_ids() == set()
     assert list(worker._unmatched_write_failures) == ["tOtherRank"]
+
+
+def _write_consumer(
+    wrapper: MoRIIOWrapper,
+    mapping: dict[str, str],
+    recv_ids: set[str] | None = None,
+    write_recv_timeout: float = 900.0,
+) -> SimpleNamespace:
+    worker = SimpleNamespace(
+        mode=MoRIIOMode.WRITE,
+        is_producer=False,
+        moriio_wrapper=wrapper,
+        moriio_config=SimpleNamespace(write_recv_timeout=write_recv_timeout),
+        transfer_id_to_request_id=mapping,
+        _unmatched_write_failures=OrderedDict(),
+        _write_recv_ids=recv_ids or set(),
+        _write_recv_deadlines={},
+    )
+
+    def get_finished():
+        done = {
+            mapping[t] for t in wrapper.pop_finished_write_req_ids() if t in mapping
+        }
+        return set(), done
+
+    worker.get_finished = get_finished
+    worker._expire_stalled_write_recvs = lambda settled: (
+        MoRIIOConnectorWorker._expire_stalled_write_recvs(worker, settled)
+    )
+    return worker
+
+
+def _writer_report(wrapper: MoRIIOWrapper, kind: str, sender: list[int]) -> None:
+    with patch.object(moriio_engine, "get_role", return_value=ROLE.CONSUMER):
+        wrapper._handle_structured_message(
+            {"type": kind, "transfer_id": "tA", "num_writers": 2, "sender": sender}
+        )
+
+
+def test_write_recv_missing_a_writer_report_fails_after_timeout(monkeypatch):
+    """A lost write_done must fail the load, not leave the request waiting."""
+    now = [0.0]
+    monkeypatch.setattr(moriio_connector.time, "monotonic", lambda: now[0])
+    wrapper = _real_wrapper()
+    worker = _write_consumer(
+        wrapper, {"tA": "req-1"}, recv_ids={"tA"}, write_recv_timeout=10.0
+    )
+
+    assert MoRIIOConnectorWorker.get_transfer_results(worker).failed_recving == set()
+    _writer_report(wrapper, "write_done", [0, 0])
+    now[0] = 11.0
+    results = MoRIIOConnectorWorker.get_transfer_results(worker)
+
+    assert results.failed_recving == {"req-1"}
+    assert results.finished_recving == {"req-1"}
+    # The missing writer's late report must not complete the load again.
+    _writer_report(wrapper, "write_done", [1, 0])
+    now[0] = 30.0
+    results = MoRIIOConnectorWorker.get_transfer_results(worker)
+    assert results.finished_recving == set()
+    assert results.failed_recving == set()
+
+
+def test_failed_write_recv_releases_the_prefill_writers():
+    """The decode reuses a failed receive's blocks, so no writer may still
+    write into them."""
+    from unittest.mock import Mock
+
+    released = Mock()
+    scheduler = SimpleNamespace(
+        is_producer=False,
+        _write_recvs_in_flight={"req-1": False, "req-2": False},
+        _write_recv_notified={
+            "req-1": {"transfer_id": "tA"},
+            "req-2": {"transfer_id": "tB"},
+        },
+        _release_write_prefill_blocks=released,
+    )
+    output = SimpleNamespace(
+        finished_recving={"req-1", "req-2"},
+        failed_recving={"req-1"},
+        kv_connector_worker_meta=None,
+    )
+
+    MoRIIOConnectorScheduler.update_connector_output(scheduler, output)
+
+    released.assert_called_once_with("req-1", {"transfer_id": "tA"})
+    assert scheduler._write_recv_notified == {}
+    assert scheduler._write_recvs_in_flight == {}
+
+
+def test_completed_write_recv_is_not_failed_by_the_timeout(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(moriio_connector.time, "monotonic", lambda: now[0])
+    wrapper = _real_wrapper()
+    worker = _write_consumer(
+        wrapper, {"tA": "req-1"}, recv_ids={"tA"}, write_recv_timeout=10.0
+    )
+
+    MoRIIOConnectorWorker.get_transfer_results(worker)
+    _writer_report(wrapper, "write_done", [0, 0])
+    _writer_report(wrapper, "write_done", [1, 0])
+    now[0] = 5.0
+    assert MoRIIOConnectorWorker.get_transfer_results(worker).finished_recving == {
+        "req-1"
+    }
+    # The scheduler lists the receive until it has seen the completion.
+    now[0] = 30.0
+    results = MoRIIOConnectorWorker.get_transfer_results(worker)
+    assert results.failed_recving == set()
+    assert results.finished_recving == set()
 
 
 def test_write_rejects_unmappable_tp_before_scheduling_any_layer(

@@ -47,6 +47,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     get_role,
     pod_index,
     supports_zero_submit_abort,
+    trace_write,
     zmq_ctx,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_tp_mapping import (
@@ -294,6 +295,13 @@ class MoRIIOWriter:
                 if transfer_id in self._sealed_writes:
                     continue
                 self._sealed_writes[transfer_id] = write_count
+                trace_write(
+                    "P sealed transfer=%s writes=%d alloc_received=%s",
+                    transfer_id,
+                    write_count,
+                    transfer_id
+                    in self.worker.moriio_wrapper.done_remote_allocate_req_dict,
+                )
                 request_info = (
                     self.worker.moriio_wrapper.done_remote_allocate_req_dict.get(
                         transfer_id
@@ -973,6 +981,13 @@ class MoRIIOWriter:
         # to eliminate the need for this notification.
         # Consider including the first gen token from prefill in the notification
 
+        trace_write(
+            "P write_done transfer=%s req=%s bytes=%d targets=%s",
+            transfer_id,
+            request_id,
+            bytes_written,
+            list(notify_targets),
+        )
         # Send completion notification
         for (remote_ip, remote_port), num_writers in notify_targets.items():
             self.worker.moriio_wrapper.send_notify(
@@ -1464,6 +1479,12 @@ class MoRIIOWrapper:
                 "block_notify_list cannot be empty in remote allocate message"
             )
 
+        trace_write(
+            "P alloc transfer=%s decode_rank=%s blocks=%d",
+            transfer_id,
+            decode_dp_rank,
+            len(block_notify_list),
+        )
         with self.lock:
             if self._is_transfer_terminal_locked(transfer_id):
                 logger.debug(
@@ -1496,6 +1517,13 @@ class MoRIIOWrapper:
         transfer_id = data["transfer_id"]
         num_writers = int(data.get("num_writers", 1))
         sender = data.get("sender")
+        trace_write(
+            "D report transfer=%s sender=%s failed=%s num_writers=%d",
+            transfer_id,
+            sender,
+            failed,
+            num_writers,
+        )
         with self.lock:
             if self._is_transfer_terminal_locked(transfer_id):
                 return
@@ -1526,6 +1554,7 @@ class MoRIIOWrapper:
             raise MoRIIOError(
                 f"Invalid consumer_tp_size in release message: {consumer_tp_size}"
             )
+        trace_write("P release transfer=%s", transfer_id)
         with self.lock:
             self.done_req_ids.append(MoRIIOTransferAck(transfer_id, consumer_tp_size))
             self.done_remote_allocate_req_dict.pop(transfer_id, None)
@@ -1547,6 +1576,20 @@ class MoRIIOWrapper:
             self._mark_transfer_terminal_locked(transfer_id)
             self.done_req_ids.append(MoRIIOTransferAck(transfer_id))
             return True
+
+    def expire_write_recv(self, transfer_id: TransferId) -> list[Any] | None:
+        """Give up on a WRITE receive whose writers never all reported.
+
+        Marks the transfer terminal so late reports are ignored. Returns the
+        writers that did report ((pp_rank, tp_rank), or None for peers that do
+        not name themselves), or None if the transfer already finished.
+        """
+        with self.lock:
+            if self._is_transfer_terminal_locked(transfer_id):
+                return None
+            senders, _ = self._write_done_senders.pop(transfer_id, (set(), False))
+            self._mark_transfer_terminal_locked(transfer_id)
+        return [s if isinstance(s, tuple) else None for s in senders]
 
     def _handle_completion_message(self, msg: str):
         with self.lock:

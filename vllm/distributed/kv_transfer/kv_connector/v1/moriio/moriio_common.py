@@ -369,6 +369,14 @@ _DEPRECATED_ENV_VARS: dict[str, str] = {
     "VLLM_MORIIO_NUM_WORKERS": "num_workers",
 }
 
+_WRITE_TRACE = os.environ.get("VLLM_MORIIO_WRITE_TRACE", "0") == "1"
+
+
+def trace_write(msg: str, *args: Any) -> None:
+    """Log one WRITE-path event of a transfer when VLLM_MORIIO_WRITE_TRACE=1."""
+    if _WRITE_TRACE:
+        logger.info("[moriio-write] " + msg, *args)
+
 
 def _warn_deprecated_env_vars() -> None:
     for env_var, new_key in _DEPRECATED_ENV_VARS.items():
@@ -399,6 +407,7 @@ class MoRIIOConfig:
     transfer_timeout: float
     defer_timeout: float
     recv_abort_timeout: float
+    write_recv_timeout: float = 900.0
     pp_rank: int = 0
     pp_size: int = 1
     # Port distance between the same worker of consecutive pipeline stages.
@@ -440,6 +449,9 @@ class MoRIIOConfig:
         #                     READ release notification (sec).
         # recv_abort_timeout -> Timeout before an in-flight recv whose RDMA
         #                     completion never arrived is aborted (sec).
+        # write_recv_timeout -> WRITE mode: timeout before a decode receive
+        #                     that never got every writer's report is failed
+        #                     (sec).
 
         # Knobs for RDMA transfers, ignored if on xgmi backend
         # qp_per_transfer  -> Number of RDMA Queue Pairs per KV transfer.
@@ -503,6 +515,13 @@ class MoRIIOConfig:
             ),
         )
 
+        write_recv_timeout = _positive_finite_timeout(
+            "kv_connector_extra_config.write_recv_timeout",
+            extra_config.get(
+                "write_recv_timeout", MoRIIOConstants.DEFAULT_WRITE_RECV_TIMEOUT
+            ),
+        )
+
         return cls(
             local_ip=resolve_host_ip(extra_config),
             local_kv_port=get_open_port(),
@@ -531,6 +550,7 @@ class MoRIIOConfig:
             transfer_timeout=transfer_timeout,
             defer_timeout=defer_timeout,
             recv_abort_timeout=recv_abort_timeout,
+            write_recv_timeout=write_recv_timeout,
         )
 
 
@@ -578,6 +598,12 @@ class MoRIIOConstants:
     # is aborted, so the decode worker does not hang on it forever.
     # Overridable via kv_connector_extra_config["recv_abort_timeout"].
     DEFAULT_RECV_ABORT_TIMEOUT = 120.0
+    # WRITE mode: timeout (seconds) before the decode fails a receive whose
+    # writers never all reported (a lost write_done, or a write the prefill
+    # never issued). The clock starts at decode allocation, so it must exceed
+    # the longest prefill queue plus compute time.
+    # Overridable via kv_connector_extra_config["write_recv_timeout"].
+    DEFAULT_WRITE_RECV_TIMEOUT = 900.0
 
 
 # The router embeds both zmq_addresses in the request_id:
@@ -690,6 +716,8 @@ class MoRIIOConnectorMetadata(KVConnectorMetadata):
         self.reqs_to_abort: dict[ReqId, ReqMeta] = {}
         self.reqs_to_send: dict[ReqId, float] = {}
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
+        # WRITE consumer: transfers the decode is still waiting to receive.
+        self.write_recv_transfer_ids: set[TransferId] = set()
         self.order_reads_after_compute_stream = False
         self.unzeroed_read_block_ids: set[int] = set()
 

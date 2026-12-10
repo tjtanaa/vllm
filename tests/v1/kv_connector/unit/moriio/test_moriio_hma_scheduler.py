@@ -914,6 +914,7 @@ def test_plain_write_notify_skips_blocks_of_the_local_prefix_hit(
         mode=MoRIIOMode.WRITE,
         is_producer=False,
         _write_recvs_in_flight={},
+        _write_recv_notified={},
         _has_mamba=False,
         block_size=16,
         tp_size=1,
@@ -1307,6 +1308,7 @@ def test_read_release_without_prefill_address_is_skipped(peer_known):
     sched._has_mamba = False
     sched.blocks_per_sw = [0]
     sched._write_recvs_in_flight = {}
+    sched._write_recv_notified = {}
     params = {
         "do_remote_prefill": True,
         "transfer_id": "tx",

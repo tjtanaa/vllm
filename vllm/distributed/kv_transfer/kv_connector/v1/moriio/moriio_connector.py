@@ -67,6 +67,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     resolve_host_ip,
     set_role,
     supports_zero_submit_abort,
+    trace_write,
     zmq_ctx,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine import (
@@ -863,6 +864,8 @@ class MoRIIOConnectorScheduler:
         # finished (e.g. aborted). A finished one keeps its transfer_id mapping
         # so the late write_done can still release its delayed-free blocks.
         self._write_recvs_in_flight: dict[ReqId, bool] = {}
+        # Params of the WRITE receives whose allocation this scheduler sent.
+        self._write_recv_notified: dict[ReqId, dict[str, Any]] = {}
 
     def get_exchange_clipped_blocks(
         self,
@@ -1047,6 +1050,9 @@ class MoRIIOConnectorScheduler:
             data["num_skip_blocks"] = num_skip_blocks
         if block_start_tokens:
             data["block_start_tokens"] = block_start_tokens
+        trace_write(
+            "D alloc transfer=%s req=%s to=%s", transfer_id, req_id, path
+        )
         serialized_data = msgpack.dumps(data)
         self.paths[path].send(serialized_data)
 
@@ -1460,6 +1466,9 @@ class MoRIIOConnectorScheduler:
                                 else {}
                             ),
                         )
+                    self._write_recv_notified[request.request_id] = dict(
+                        request.kv_transfer_params
+                    )
 
             # Only trigger 1 KV transfer per request.
 
@@ -1628,6 +1637,12 @@ class MoRIIOConnectorScheduler:
     ) -> KVConnectorMetadata:
         meta = MoRIIOConnectorMetadata()
         meta.transfer_id_to_request_id = self.transfer_id_to_request_id
+        if self.mode == MoRIIOMode.WRITE and not self.is_producer:
+            meta.write_recv_transfer_ids = {
+                self.request_id_to_transfer_id[req_id]
+                for req_id in self._write_recvs_in_flight
+                if req_id in self.request_id_to_transfer_id
+            }
 
         if self.mode == MoRIIOMode.WRITE and get_role() == ROLE.PRODUCER:
             # This is the logic for checking against chunked prefill.
@@ -2082,7 +2097,13 @@ class MoRIIOConnectorScheduler:
         step zeroes them.
         """
         if not self.is_producer:
+            failed = connector_output.failed_recving or set()
             for req_id in connector_output.finished_recving or ():
+                params = self._write_recv_notified.pop(req_id, None)
+                if params is not None and req_id in failed:
+                    # These blocks are reused now: stop the prefill writers
+                    # that have not submitted yet.
+                    self._release_write_prefill_blocks(req_id, params)
                 if self._write_recvs_in_flight.pop(req_id, False):
                     self.unmap_request_id(req_id)
             worker_meta = connector_output.kv_connector_worker_meta
@@ -2238,6 +2259,9 @@ class MoRIIOConnectorWorker:
         # Retried each step until the mapping is established.
         self._unmatched_write_completions: set[str] = set()
         self._unmatched_write_failures: OrderedDict[TransferId, None] = OrderedDict()
+        # WRITE consumer: deadline of each receive still waiting for its writers.
+        self._write_recv_ids: set[TransferId] = set()
+        self._write_recv_deadlines: dict[TransferId, float] = {}
         # Producer-side READ-mode ACK fan-in. When decode TP is larger than
         # prefill TP, multiple decode ranks can read from one prefill rank and
         # notify the same transfer_id. Blocks are reusable only after all ACKs.
@@ -3400,6 +3424,12 @@ class MoRIIOConnectorWorker:
                 if id in self.transfer_id_to_request_id
             }
             self._unmatched_write_completions -= matched_xfer_ids
+            for transfer_id in matched_xfer_ids:
+                trace_write(
+                    "D recv done transfer=%s req=%s",
+                    transfer_id,
+                    self.transfer_id_to_request_id[transfer_id],
+                )
 
         return done_sending, done_recving
 
@@ -3418,12 +3448,59 @@ class MoRIIOConnectorWorker:
             while len(pending) > _MAX_UNMATCHED_WRITE_FAILURES:
                 pending.popitem(last=False)
             done_recving |= failed_recving
+            expired = self._expire_stalled_write_recvs(done_recving)
+            failed_recving |= expired
+            done_recving |= expired
 
         return KVConnectorTransferResults(
             finished_sending=done_sending,
             finished_recving=done_recving,
             failed_recving=failed_recving,
         )
+
+    def _expire_stalled_write_recvs(self, settled_req_ids: set[ReqId]) -> set[ReqId]:
+        """Fail WRITE receives whose writers have not all reported in time.
+
+        The decode learns of a WRITE only from the writers' write_done or
+        write_failed reports, so a report that is lost, or a write the prefill
+        never issues, would otherwise leave the request waiting forever.
+        """
+        now = time.monotonic()
+        mapping = self.transfer_id_to_request_id
+        deadlines = self._write_recv_deadlines
+        for transfer_id in list(deadlines):
+            if transfer_id not in self._write_recv_ids:
+                del deadlines[transfer_id]
+        expired: set[ReqId] = set()
+        for transfer_id in self._write_recv_ids:
+            req_id = mapping.get(transfer_id)
+            if req_id is None:
+                continue
+            deadline = deadlines.get(transfer_id)
+            if req_id in settled_req_ids:
+                # Settled requests stay listed until the scheduler sees them.
+                deadlines[transfer_id] = math.inf
+            elif deadline is None:
+                deadlines[transfer_id] = now + self.moriio_config.write_recv_timeout
+            elif now >= deadline:
+                deadlines[transfer_id] = math.inf
+                senders = self.moriio_wrapper.expire_write_recv(transfer_id)
+                if senders is None:
+                    # It completed meanwhile; the next poll reports it.
+                    continue
+                logger.error(
+                    "MoRIIO WRITE receive for request %s (transfer %s) timed out "
+                    "after %.0fs with %d writer report(s) from (pp_rank, tp_rank) "
+                    "%s; failing its KV load "
+                    "(kv_connector_extra_config.write_recv_timeout).",
+                    req_id,
+                    transfer_id,
+                    self.moriio_config.write_recv_timeout,
+                    len(senders),
+                    senders,
+                )
+                expired.add(req_id)
+        return expired
 
     def _pop_done_transfers(self) -> set[str]:
         done_req_ids: set[str] = set()
@@ -3856,6 +3933,7 @@ class MoRIIOConnectorWorker:
             self.moriio_wrapper.async_wait_reqid()
             return
         if self.mode == MoRIIOMode.WRITE:
+            self._write_recv_ids = metadata.write_recv_transfer_ids
             return
         self._unzeroed_read_block_ids = metadata.unzeroed_read_block_ids
 
