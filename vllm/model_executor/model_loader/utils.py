@@ -209,6 +209,13 @@ def process_weights_after_loading(
     if hasattr(model, "process_weights_after_loading"):
         model.process_weights_after_loading()
 
+    # Online FP8 for the remaining bf16 linears (ROCm, opt-in): last, so every
+    # hook above still saw bf16 weights, and before model memory is measured.
+    from vllm.model_executor.layers import rocm_fp8_linear
+
+    if rocm_fp8_linear.ENABLED:
+        rocm_fp8_linear.convert_model(model)
+
     # Needed for torchao model reloading via model.reload_weights
     # @kylesayrs @jerryzh168 this can be removed if callers move to `reload_weights`
     if model_config.quantization == "torchao":

@@ -12,6 +12,7 @@ from vllm import _custom_ops as ops
 from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.logger import init_logger
+from vllm.model_executor.layers import rocm_fp8_linear
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.utils.flashinfer import (
     flashinfer_bf16_mm,
@@ -439,6 +440,10 @@ def rocm_unquantized_gemm_impl(
     from vllm.platforms.rocm import on_gfx1x, on_gfx9, on_gfx11, on_gfx950
 
     n = x.numel() // x.size(-1)
+    if rocm_fp8_linear.ENABLED:
+        out = rocm_fp8_linear.maybe_apply(x, weight, bias, n)
+        if out is not None:
+            return out
     m = weight.shape[0]
     k = weight.shape[1]
 
