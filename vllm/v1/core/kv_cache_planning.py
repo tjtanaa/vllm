@@ -343,6 +343,53 @@ def _get_kv_cache_groups_uniform_type(
     return [KVCacheGroupSpec(list(spec.kv_cache_specs.keys()), spec)]
 
 
+def _shrink_largest_attention_pages(
+    kv_cache_spec: dict[str, KVCacheSpec], max_page_size: int
+) -> tuple[dict[str, KVCacheSpec], int]:
+    """When only non-MLA attention layers (e.g. a GQA draft on the last pipeline
+    stage) hold the largest page and Mamba layers are present, shrink those layers'
+    block size so their page matches the largest other page. Otherwise every Mamba
+    state page would be padded up to the attention page, wasting most of the cache."""
+    largest = [
+        spec for spec in kv_cache_spec.values() if spec.page_size_bytes == max_page_size
+    ]
+    if not all(
+        isinstance(spec, AttentionSpec) and not isinstance(spec, MLAAttentionSpec)
+        for spec in largest
+    ) or not any(isinstance(spec, MambaSpec) for spec in kv_cache_spec.values()):
+        return kv_cache_spec, max_page_size
+    others = {
+        spec.page_size_bytes
+        for spec in kv_cache_spec.values()
+        if spec.page_size_bytes != max_page_size
+    }
+    target = max(others)
+    if max_page_size % target:
+        return kv_cache_spec, max_page_size
+    ratio = max_page_size // target
+    if any(spec.block_size % ratio for spec in largest):
+        return kv_cache_spec, max_page_size
+    shrunk = {
+        name: replace(spec, block_size=spec.block_size // ratio)
+        if spec.page_size_bytes == max_page_size
+        else spec
+        for name, spec in kv_cache_spec.items()
+    }
+    assert all(
+        shrunk[name].page_size_bytes == target
+        for name, spec in kv_cache_spec.items()
+        if spec.page_size_bytes == max_page_size
+    )
+    logger.info(
+        "KV page size: attention block size divided by %d (page %d -> %d bytes) "
+        "instead of padding Mamba pages",
+        ratio,
+        max_page_size,
+        target,
+    )
+    return shrunk, target
+
+
 def unify_kv_cache_spec_page_size(
     kv_cache_spec: dict[str, KVCacheSpec],
 ) -> dict[str, KVCacheSpec]:
@@ -373,6 +420,9 @@ def unify_kv_cache_spec_page_size(
         return kv_cache_spec
 
     max_page_size = max(page_sizes)
+    kv_cache_spec, max_page_size = _shrink_largest_attention_pages(
+        kv_cache_spec, max_page_size
+    )
     new_kv_cache_spec = {}
     for layer_name, layer_spec in kv_cache_spec.items():
         if layer_spec.page_size_bytes == max_page_size:
