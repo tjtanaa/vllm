@@ -8,6 +8,10 @@ the fused allreduce+RMSNorm path share a single AITER instance with its IPC buff
 
 """
 
+import weakref
+from collections.abc import Callable
+from typing import Any, ClassVar
+
 import torch
 from torch.distributed import ProcessGroup
 
@@ -15,6 +19,22 @@ from torch.distributed import ProcessGroup
 class AiterCustomAllreduce:
     # Default IPC buffer size for AITER's CustomAllreduce.
     MAX_SIZE: int = 8192 * 1024 * 8 * 2
+
+    # In creation order, which is the same on every rank.
+    _instances: ClassVar[list[weakref.ref["AiterCustomAllreduce"]]] = []
+
+    @classmethod
+    def release_graph_buffers(cls) -> None:
+        """Forget the graph buffers registered so far. Call it on every rank of
+        each group, once the graphs that use them are released.
+
+        AITER appends the buffers of each capture to a table of fixed size, so
+        repeated re-captures would overflow it. It can only be emptied by
+        building the communicator again."""
+        for ref in cls._instances:
+            if (comm := ref()) is not None and comm.registers_graph_buffers:
+                comm._impl.close()
+                comm._impl = comm._make_impl()
 
     @classmethod
     def effective_max_size(cls) -> int:
@@ -39,8 +59,12 @@ class AiterCustomAllreduce:
         kwargs = {}
         if not register_graph_buffers:
             kwargs["enable_register_for_capturing"] = False
-        self._impl = _AiterCustomAllreduce(group, device, max_size=max_size, **kwargs)
+        self._make_impl: Callable[[], Any] = lambda: _AiterCustomAllreduce(
+            group, device, max_size=max_size, **kwargs
+        )
+        self._impl = self._make_impl()
         self._register_graph_buffers = register_graph_buffers
+        self._instances.append(weakref.ref(self))
 
     @property
     def aiter_ca(self):
