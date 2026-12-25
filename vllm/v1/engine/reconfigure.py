@@ -21,6 +21,9 @@ logger = init_logger(__name__)
 
 _LIVE_CHANGE = "vllm.reconfigure"
 
+# Seconds. A rank that raises inside a collective leaves the others waiting in it.
+_STEP_TIMEOUT = 600
+
 # Any function may run inside a graph, so every change re-records them all.
 _LEVEL = "L2"
 _INVALIDATES = ["graphs", "all_reduce_registrations", "prefix_cache"]
@@ -56,7 +59,7 @@ def _run_step(engine_core: Any, name: str, args: tuple) -> Acks:
         changes, count_on_device = args
         args = (msgspec.convert(changes, list[CodeChange]), count_on_device)
     try:
-        return engine_core.collective_rpc(run_step, args=(name, args))
+        return engine_core.collective_rpc(run_step, _STEP_TIMEOUT, (name, args))
     except Exception as e:
         # The caller decides about the pause, not `call_live_change`.
         raise LiveChangeNotApplied(f"{type(e).__name__}: {e}") from e
@@ -87,11 +90,12 @@ def _check_matched(acks: Acks) -> None:
 def _check_ran(acks: Acks) -> None:
     for reports in zip(*(ack["code"] for ack in acks), strict=True):
         if reports[0]["kind"] == "forward":
-            # A module runs wherever it exists.
+            # A module runs wherever it exists, in the prefill and the decode batch.
             ran = all(
-                any(any(counts.values()) for counts in report["ran"].values())
+                any(counts.values())
                 for report in reports
                 if report["matched"]
+                for counts in report["ran"].values()
             )
         else:
             # Warm-up counts too: `verify` prepares no inputs and samples nothing.

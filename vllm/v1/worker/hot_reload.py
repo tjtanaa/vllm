@@ -11,6 +11,7 @@ import gc
 import hashlib
 import importlib
 import importlib.util
+import random
 import sys
 import tempfile
 import time
@@ -22,6 +23,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -88,18 +90,21 @@ class Hits:
         return hits
 
 
+def _stock(value: Any, installed: list["Patch"]) -> Any:
+    """What `value` replaced, if it is the replacement of an installed patch."""
+    return next((s.old for p in installed for s in p.slots if s.new is value), value)
+
+
 class Slot:
     """An attribute that a patch replaces."""
 
     def __init__(self, owner: Any, name: str, installed: list["Patch"]):
         self.owner = owner
         self.name = name
-        current = vars(owner).get(name)
+        self._installed = installed
         # The stock value, also while an installed patch holds the attribute.
         # None if the owner inherits it from its class.
-        self.old = next(
-            (s.old for p in installed for s in p.slots if s.new is current), current
-        )
+        self.old = _stock(vars(owner).get(name), installed)
         self.new: Any = None
 
     @property
@@ -110,7 +115,7 @@ class Slot:
         is_class = isinstance(self.owner, type)
         for cls in self.owner.__mro__[1:] if is_class else type(self.owner).__mro__:
             if self.name in vars(cls):
-                value = vars(cls)[self.name]
+                value = _stock(vars(cls)[self.name], self._installed)
                 return value if is_class else value.__get__(self.owner)
         raise AttributeError(f"{self.owner!r} has no attribute {self.name!r}")
 
@@ -139,7 +144,7 @@ class Patch:
         self._counted_kernels: set[Any] = set()
         # Triton and Dynamo read source back from a file.
         self._copy = tempfile.TemporaryDirectory(prefix="vllm-hot-reload-")
-        candidate = _load(change, Path(self._copy.name))
+        self.candidate = candidate = _load(change, Path(self._copy.name))
         if change.kind == "forward":
             make_forward = _get(candidate, "make_forward", change)
             self.slots = [
@@ -339,8 +344,23 @@ def prepare(
     ]
     if len(set(replaced)) != len(replaced):
         raise ValueError("Two changes replace the same function")
+    _link(prepared, state.installed)
     state.prepared = prepared
     return {"code": [patch.report() for patch in prepared]}
+
+
+def _link(prepared: list[Patch], installed: list[Patch]) -> None:
+    """Point what the new sources imported at the code that will be in place."""
+    new = {id(s.old): s.new for p in prepared for s in p.slots if s.old is not None}
+    for patch in prepared:
+        own = [slot.new for slot in patch.slots]
+        for name, value in list(vars(patch.candidate).items()):
+            stock = _stock(value, installed)
+            linked = new.get(id(stock), stock)
+            # A source may call what it replaces.
+            linked = stock if any(linked is slot for slot in own) else linked
+            if linked is not value and not any(value is slot for slot in own):
+                setattr(patch.candidate, name, linked)
 
 
 def swap(worker: "Worker") -> dict[str, Any]:
@@ -356,8 +376,15 @@ def rollback(worker: "Worker") -> dict[str, Any]:
 
 
 def recapture(worker: "Worker") -> dict[str, Any]:
-    with jit_monitor.suspend():
-        worker.recapture_cuda_graphs()
+    # Warm-up seeds them again, which would repeat the samples since startup.
+    python_state, numpy_state = random.getstate(), np.random.get_state()
+    devices = [worker.device] if torch.cuda.is_available() else []
+    try:
+        with jit_monitor.suspend(), torch.random.fork_rng(devices):
+            worker.recapture_cuda_graphs()
+    finally:
+        random.setstate(python_state)
+        np.random.set_state(numpy_state)
     return {}
 
 

@@ -4,6 +4,7 @@
 
 import asyncio
 import importlib
+import random
 import sys
 from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
@@ -101,7 +102,7 @@ class Client:
     async def call_live_change(self, name, step, args):
         self.calls.append(step)
         engine_core = SimpleNamespace(
-            collective_rpc=lambda fn, args: [fn(self.worker, *args)]
+            collective_rpc=lambda fn, timeout, args: [fn(self.worker, *args)]
         )
         value = reconfigure._run_step(engine_core, step, args)
         return [LiveChangeResult("applied", value, rank=0)]
@@ -274,6 +275,63 @@ def test_waits_for_requests_with_a_kv_connector(client):
     client.vllm_config.kv_transfer_config = object()
     client.put()
     assert "pause:wait" in client.calls
+
+
+def test_refuses_a_forward_that_decode_does_not_run(client, worker):
+    dummy_run = worker.model_runner._dummy_run
+    worker.model_runner._dummy_run = lambda *args, uniform_decode, **kwargs: (
+        None if uniform_decode else dummy_run()
+    )
+    with pytest.raises(reconfigure.ReconfigureError, match="did not run"):
+        client.put(("forward", "layers.*", ONE))
+    assert worker.model() == 0
+
+
+def test_a_new_source_does_not_keep_the_previous_code(client, worker, modules):
+    lib, user = modules
+    lib.other = lambda x: lib.function(x)
+    worker.model_runner._dummy_run = lambda *args, **kwargs: (
+        lib.function(0),
+        lib.other(0),
+    )
+    client.put(("python", "hr_lib:function", FUNCTION))
+    assert lib.function(1) == 20
+    importer = """
+from hr_lib import function
+
+def make_function(original):
+    return lambda x: function(x)
+"""
+    client.put(("python", "hr_lib:other", importer))
+    assert lib.other(1) == 2
+    client.put(
+        ("python", "hr_lib:other", importer), ("python", "hr_lib:function", FUNCTION)
+    )
+    assert lib.other(1) == 20
+
+
+def test_a_module_forward_replaces_a_class_forward(client, worker, monkeypatch):
+    lib = ModuleType("hr_layer")
+    vars(lib)["Layer"] = Layer
+    monkeypatch.setitem(sys.modules, "hr_layer", lib)
+    whole_class = """
+def make_function(original):
+    return lambda self, x: original(self, x) + 5
+"""
+    client.put(("python", "hr_layer:Layer.forward", whole_class))
+    assert worker.model() == 10
+    client.put(("forward", "layers.*", ONE))
+    assert worker.model() == 2
+    client.put()
+    assert worker.model() == 0
+
+
+def test_samples_do_not_repeat_after_a_reload(client, worker):
+    worker.recapture_cuda_graphs = lambda: (random.seed(0), torch.manual_seed(0))
+    client.put()
+    first = random.random(), torch.rand(()).item()
+    client.put()
+    assert (random.random(), torch.rand(()).item()) != first
 
 
 KERNEL = """

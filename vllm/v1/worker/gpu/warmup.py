@@ -48,6 +48,8 @@ def preserve_serving_state(model_runner: GPUModelRunner) -> Generator[None]:
     try:
         yield
     finally:
+        # A dummy run that raised leaves it disabled.
+        model_runner.kv_connector.set_disabled(False)
         _remove_all_requests(model_runner)
         model_runner.block_tables.redirect_writes_to_null_block = False
         if model_runner.kv_block_zeroer is not None:
