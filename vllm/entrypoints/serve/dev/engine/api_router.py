@@ -8,14 +8,14 @@ import msgspec
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from vllm.engine.protocol import EngineClient
 from vllm.v1.engine import reconfigure
+from vllm.v1.engine.async_llm import AsyncLLM
 
 router = APIRouter()
 _lock = asyncio.Lock()
 
 
-def engine_client(request: Request) -> EngineClient:
+def engine_client(request: Request) -> AsyncLLM:
     return request.app.state.engine_client
 
 

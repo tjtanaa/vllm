@@ -96,6 +96,7 @@ class Client:
         self.worker = worker
         self.calls = []
         self.vllm_config = SimpleNamespace(kv_transfer_config=None)
+        self.engine_core = SimpleNamespace(call_utility_async=self.call_utility)
 
     async def call_live_change(self, name, step, args):
         self.calls.append(step)
@@ -108,7 +109,8 @@ class Client:
     async def is_paused(self):
         return False
 
-    async def pause_generation(self, *, mode, clear_cache):
+    async def call_utility(self, method, mode, *args):
+        assert (method, args) == ("pause_scheduler", (True, True, False))
         self.calls.append(f"pause:{mode}")
 
     async def resume_generation(self):

@@ -12,9 +12,9 @@ from typing import Any, Literal
 
 import msgspec
 
-from vllm.engine.protocol import EngineClient
 from vllm.logger import init_logger
 from vllm.plugins.live_changes import LiveChangeNotApplied, register_live_change
+from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.worker.hot_reload import CodeChange, run_step
 
 logger = init_logger(__name__)
@@ -67,7 +67,7 @@ def register() -> None:
     register_live_change(_LIVE_CHANGE, _run_step)
 
 
-async def _step(client: EngineClient, name: str, *args: Any) -> Acks:
+async def _step(client: AsyncLLM, name: str, *args: Any) -> Acks:
     """Run a step on every worker. Raises if it failed on any."""
     results = await client.call_live_change(_LIVE_CHANGE, name, args)
     acks = [ack for r in results if r.status == "applied" for ack in r.value]
@@ -101,7 +101,7 @@ def _check_ran(acks: Acks) -> None:
             raise RuntimeError(f"The engine did not run {reports[0]['target']!r}")
 
 
-async def _rollback(client: EngineClient, cause: Exception) -> None:
+async def _rollback(client: AsyncLLM, cause: Exception) -> None:
     logger.error("Reconfiguration failed, rolling back: %s", cause)
     try:
         await _step(client, "rollback")
@@ -114,9 +114,7 @@ async def _rollback(client: EngineClient, cause: Exception) -> None:
         ) from e
 
 
-async def reconfigure(
-    client: EngineClient, request: ReconfigureRequest
-) -> dict[str, Any]:
+async def reconfigure(client: AsyncLLM, request: ReconfigureRequest) -> dict[str, Any]:
     """Bring the engine to the code in `request`, or leave it as it was and raise
     `ReconfigureError`. The caller must not run two of these at a time."""
     seconds: dict[str, float] = {}
@@ -162,7 +160,11 @@ async def reconfigure(
     paused_at = time.perf_counter()
     serving = True
     try:
-        await client.pause_generation(mode=mode, clear_cache=True)
+        # `pause_generation` would reject new requests in `wait` mode. This queues
+        # them, so the multimodal processor cache they may read has to stay too.
+        await client.engine_core.call_utility_async(
+            "pause_scheduler", mode, True, True, False
+        )
         seconds["pause"] = time.perf_counter() - paused_at
         try:
             await timed("swap")
@@ -185,6 +187,6 @@ async def reconfigure(
     return result("applied")
 
 
-async def report(client: EngineClient) -> Acks:
+async def report(client: AsyncLLM) -> Acks:
     """What each worker runs now, and how often it ran it."""
     return await _step(client, "report")
