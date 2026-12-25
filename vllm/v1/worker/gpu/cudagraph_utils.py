@@ -505,6 +505,9 @@ class CudaGraphManager:
         """
         if capture_descs is None:
             capture_descs = self._capture_descs
+        # Libraries keep a workspace per capture stream (wvSplitKrc has 8 at most),
+        # so a re-capture takes the stream it had before.
+        stream = stream or self.capture_stream
         with graph_capture(self.device, stream) as context, ExitStack() as stack:
             self.capture_stream = context.stream
             if self.ubatch_runner is not None:
