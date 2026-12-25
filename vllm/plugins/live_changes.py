@@ -54,7 +54,7 @@ class LiveChangeResult(msgspec.Struct):
 _LIVE_CHANGES: dict[str, LiveChange] = {}
 
 
-def register_live_change(  # unref: ignore[unused-function]
+def register_live_change(
     name: str, apply: Callable[..., Any], *, pause: bool = False
 ) -> None:
     """Register `apply` as the live change `name`. Registering a name again

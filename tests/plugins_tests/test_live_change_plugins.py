@@ -157,5 +157,5 @@ async def test_a_failed_pause_ends():
         [result] = await engine.call_live_change("report_core", 7)
 
         assert result.status == "not_applied"
-        assert "planted pause failure" in result.error
+        assert "planted pause failure" in str(result.error)
         await requests.finish()
