@@ -29,7 +29,7 @@ from vllm.distributed.device_communicators.aiter_custom_all_reduce import (
     AiterCustomAllreduce,
 )
 from vllm.logger import init_logger
-from vllm.triton_utils.dispatcher import _is_triton_kernel, _rebind_impls
+from vllm.triton_utils.dispatcher import _rebind_impls
 from vllm.utils import jit_monitor
 from vllm.v1.worker.gpu.cudagraph_utils import has_compiled_submodule
 from vllm.v1.worker.gpu.warmup import preserve_serving_state
@@ -158,7 +158,7 @@ class Patch:
         self.slots = [slot]
         if change.kind == "triton":
             slot.new = _get(candidate, name, change)
-            if not _is_triton_kernel(slot.new):
+            if _jit_function(slot.new) is None:
                 raise TypeError(f"{name} in the source is no Triton kernel")
             return
         make_function = _get(candidate, "make_function", change)
@@ -263,6 +263,17 @@ def _check_supported(worker: "Worker") -> None:
         )
 
 
+def _jit_function(kernel: Any) -> Any:
+    """The `@triton.jit` function below `@triton.autotune` and
+    `@triton.heuristics`, None if `kernel` is no Triton kernel."""
+    from triton.runtime.autotuner import Autotuner, Heuristics
+    from triton.runtime.jit import JITFunction
+
+    while isinstance(kernel, (Autotuner, Heuristics)):
+        kernel = kernel.fn
+    return kernel if isinstance(kernel, JITFunction) else None
+
+
 def _refresh_triton_kernels() -> set[Any]:
     """Drop the compiled code of each Triton kernel whose source, or that of a
     function it inlines, is no longer what it was compiled from.
@@ -286,9 +297,7 @@ def _refresh_triton_kernels() -> set[Any]:
     for kernel in changed:
         kernel.device_caches.clear()
     for tuner in (o for o in objects if isinstance(o, Autotuner)):
-        fn = tuner.fn
-        while fn is not None and not isinstance(fn, JITFunction):
-            fn = fn.fn
+        fn = _jit_function(tuner)
         if any(fn is kernel for kernel in changed):
             tuner.cache.clear()
     return changed

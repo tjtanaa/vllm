@@ -279,7 +279,12 @@ from vllm.triton_utils import tl, triton
 
 @triton.jit
 def helper(x):
-    return x + {}
+    return x + {0}
+
+@triton.heuristics({{}})
+@triton.jit
+def wrapped(ptr):
+    tl.store(ptr, {0})
 
 @triton.jit
 def kernel(ptr):
