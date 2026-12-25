@@ -33,6 +33,7 @@ from vllm.triton_utils.dispatcher import _is_triton_kernel, _rebind_impls
 from vllm.utils import jit_monitor
 from vllm.v1.worker.gpu.cudagraph_utils import has_compiled_submodule
 from vllm.v1.worker.gpu.warmup import preserve_serving_state
+from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
@@ -105,11 +106,13 @@ class Slot:
     def original(self) -> Any:
         if self.old is not None:
             return self.old
-        cls = type(self.owner) if isinstance(self.owner, nn.Module) else self.owner
-        inherited = getattr(cls, self.name)
-        if isinstance(self.owner, nn.Module):
-            return inherited.__get__(self.owner)
-        return inherited
+        # `getattr` would find an installed patch, and unwrap a classmethod.
+        is_class = isinstance(self.owner, type)
+        for cls in self.owner.__mro__[1:] if is_class else type(self.owner).__mro__:
+            if self.name in vars(cls):
+                value = vars(cls)[self.name]
+                return value if is_class else value.__get__(self.owner)
+        raise AttributeError(f"{self.owner!r} has no attribute {self.name!r}")
 
     def install(self) -> None:
         setattr(self.owner, self.name, self.new)
@@ -293,6 +296,8 @@ def _refresh_triton_kernels() -> set[Any]:
 def _replace(worker: "Worker", patches: list[Patch], revision: int) -> None:
     """Drop the graphs, which still point at the old kernels, then exchange the
     installed patches for `patches`."""
+    # The new code may need more of it. The re-capture locks it again.
+    current_workspace_manager().unlock()
     worker.release_cuda_graphs()
     AiterCustomAllreduce.release_graph_buffers()
     state = _state(worker)
@@ -347,7 +352,11 @@ def recapture(worker: "Worker") -> dict[str, Any]:
 
 
 def verify(worker: "Worker") -> dict[str, Any]:
-    """Run a prefill and a decode batch, and count how often each change ran."""
+    """Run a prefill and a decode batch, and count how often each change ran.
+
+    The batches do not leave the pipeline stage. So this also comes before
+    `recapture`, eagerly: there, a stage whose new code raises would leave the
+    other stages waiting for its output."""
     patches = _state(worker).installed
     runner = worker.model_runner
     ran: list[dict[str, dict[str, int]]] = [{} for _ in patches]
@@ -355,7 +364,7 @@ def verify(worker: "Worker") -> dict[str, Any]:
         "prefill": (min(runner.max_num_tokens, 64), False),
         "decode": (runner.decode_query_len, True),
     }
-    with preserve_serving_state(runner):
+    with jit_monitor.suspend(), preserve_serving_state(runner):
         for name, (num_tokens, uniform_decode) in batches.items():
             before = [patch.hits.read() for patch in patches]
             runner._dummy_run(num_tokens, uniform_decode=uniform_decode, skip_eplb=True)

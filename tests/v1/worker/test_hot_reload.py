@@ -7,6 +7,7 @@ import importlib
 import sys
 from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock
 
 import msgspec
 import pytest
@@ -73,6 +74,7 @@ def worker(monkeypatch):
     )
     monkeypatch.setattr(hot_reload, "preserve_serving_state", nullcontext)
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(hot_reload, "current_workspace_manager", MagicMock())
     worker.model = lambda: model(x).item()
     return worker
 
@@ -126,7 +128,8 @@ def client(worker):
     return Client(worker)
 
 
-STEPS = ["prepare", "pause:keep", "swap", "recapture", "verify", "resume"]
+SWAP = ["prepare", "pause:keep", "swap", "verify"]
+STEPS = [*SWAP, "recapture", "verify", "resume"]
 
 
 def test_swap_replace_and_restore(client, worker):
@@ -169,6 +172,32 @@ def test_stock_is_restored_after_a_change_of_alias(client, worker, modules):
     client.put()
     assert lib.function is stock
     assert user.function is stock
+
+
+def test_inherited_classmethod(client, worker, modules):
+    class Base:
+        @classmethod
+        def name(cls, x):
+            return x + len(cls.__name__)
+
+    class Sub(Base):
+        pass
+
+    class SubSub(Sub):
+        pass
+
+    vars(modules[0])["Sub"] = Sub
+    model = worker.model_runner.get_model()
+    model.layers[0].forward = lambda x: SubSub().name(x)
+    code = (
+        "def make_function(original):\n    return lambda cls, x: original(cls, x) * {}"
+    )
+    for factor in (10, 100):  # The second does not stack on the first.
+        client.put(("python", "hr_lib:Sub.name", code.format(factor)))
+        assert SubSub.name(0) == SubSub().name(0) == 6 * factor
+        assert Base.name(0) == 4
+    client.put()
+    assert "name" not in vars(Sub)
 
 
 def test_unsupported_engine_is_refused_before_the_pause(client, worker):
@@ -222,7 +251,7 @@ def test_rollback_to_the_previous_change(client, worker, modules):
         with pytest.raises(reconfigure.ReconfigureError) as e:
             client.put(code)
         assert e.value.serving
-        assert client.calls == [*STEPS[:-1], "rollback", "recapture", "resume"]
+        assert client.calls == [*SWAP, "rollback", "recapture", "resume"]
         assert worker.model() == 2
         assert hot_reload._state(worker).revision == 1
         client.calls.clear()

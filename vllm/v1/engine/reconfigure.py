@@ -122,7 +122,7 @@ async def reconfigure(
         try:
             return await _step(client, name, *args)
         finally:
-            seconds[name] = time.perf_counter() - start
+            seconds[name] = seconds.get(name, 0) + time.perf_counter() - start
 
     try:
         if request.max_level < _LEVEL:
@@ -162,6 +162,7 @@ async def reconfigure(
         seconds["pause"] = time.perf_counter() - paused_at
         try:
             await timed("swap")
+            _check_ran(await timed("verify"))
             await timed("recapture")
             acks = await timed("verify")
             _check_ran(acks)
