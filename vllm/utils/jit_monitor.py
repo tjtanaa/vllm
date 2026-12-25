@@ -37,6 +37,7 @@ logger = init_logger(__name__)
 JitMonitorMode = Literal["warn", "error"]
 
 _active: bool = False
+_suspended: bool = False
 _mode: JitMonitorMode = "warn"
 _verbose: bool = False
 _cutedsl_hook_installed: bool = False
@@ -91,6 +92,17 @@ def activate(*, mode: JitMonitorMode = "warn", verbose: bool = False) -> None:
     )
 
 
+@contextlib.contextmanager
+def suspend() -> Generator[None]:
+    """Expect compilations, as before `activate`, while the engine warms up again."""
+    global _suspended
+    _suspended = True
+    try:
+        yield
+    finally:
+        _suspended = False
+
+
 # ------------------------------------------------------------------
 # Triton autotuning print
 # ------------------------------------------------------------------
@@ -125,6 +137,8 @@ def _handle_jit_event(
     fn_name: str,
     detail: str | None = None,
 ) -> None:
+    if _suspended:
+        return
     message = (
         "%s %s during inference: %s%s. "
         "This causes a latency spike; consider extending warmup "

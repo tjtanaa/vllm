@@ -1203,6 +1203,8 @@ class Worker(WorkerBase):
         manager = runner.cudagraph_manager
         if manager is not None:
             manager.release_graphs()
+        if runner.model_state.supports_mm_inputs:
+            runner.model_state.encoder_runner.clear()
         speculator = runner.speculator
         for attr in vars(speculator).values() if speculator else ():
             if isinstance(attr, CudaGraphManager):

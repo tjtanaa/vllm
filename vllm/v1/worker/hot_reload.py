@@ -30,6 +30,7 @@ from vllm.distributed.device_communicators.aiter_custom_all_reduce import (
 )
 from vllm.logger import init_logger
 from vllm.triton_utils.dispatcher import _is_triton_kernel, _rebind_impls
+from vllm.utils import jit_monitor
 from vllm.v1.worker.gpu.warmup import preserve_serving_state
 
 if TYPE_CHECKING:
@@ -322,7 +323,8 @@ def rollback(worker: "Worker") -> dict[str, Any]:
 
 
 def recapture(worker: "Worker") -> dict[str, Any]:
-    worker.recapture_cuda_graphs()
+    with jit_monitor.suspend():
+        worker.recapture_cuda_graphs()
     return {"allocated_bytes": torch.accelerator.memory_allocated()}
 
 

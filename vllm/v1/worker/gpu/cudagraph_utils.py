@@ -697,6 +697,10 @@ class ModelCudaGraphManager(CudaGraphManager):
             BatchExecutionDescriptor, dict[str, int]
         ] = {}
 
+    def release_graphs(self) -> None:
+        super().release_graphs()
+        self.graph_outputs.clear()
+
     def capture(
         self,
         model: nn.Module,
