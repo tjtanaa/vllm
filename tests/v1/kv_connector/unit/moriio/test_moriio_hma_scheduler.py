@@ -121,6 +121,8 @@ class _FakeScheduler(moriio_connector.MoRIIOConnectorScheduler):  # type: ignore
         self._write_heartbeat_deadlines: dict[str, float] = {}
         self._write_heartbeat_start: dict[str, tuple[list[str], int]] = {}
         self._write_heartbeat_stop: set[str] = set()
+        self._write_cancel = False
+        self._write_cancels: set[str] = set()
         for k, v in attrs.items():
             setattr(self, k, v)
 

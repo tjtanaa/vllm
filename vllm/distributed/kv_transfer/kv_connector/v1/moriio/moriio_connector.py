@@ -1145,9 +1145,28 @@ class MoRIIOConnectorScheduler:
         # first notify port still accepts connections (a stopped or long step),
         # up to write_recv_timeout after its last heartbeat. Blocks are never
         # freed on a probe: a closed port does not prove that writes stopped.
-        self._write_recv_peers: dict[ReqId, tuple[str, int]] = {}
+        # The notify ports (P TP ranks) a receive's allocation went to.
+        self._write_recv_peers: dict[ReqId, list[tuple[str, int]]] = {}
         self._write_recv_heard: dict[ReqId, float] = {}
         self._write_probes: dict[tuple[str, int], _PrefillProbe] = {}
+        # Opt-in cancel (every prefill must support it): the prefill ranks of a
+        # receive no heartbeat renewed within two leases are asked to cancel
+        # it. Only if every rank answers that it never started and never will
+        # write it does the request fail early, with its blocks freed;
+        # otherwise it keeps waiting as before. Pending cancels -> votes by
+        # (pp, tp) sender: (writers, answer).
+        self._write_cancel = str(
+            self.kv_transfer_config.kv_connector_extra_config.get(
+                "write_cancel", "false"
+            )
+        ).lower().strip() in ("true", "1")
+        self._write_cancel_votes: dict[
+            TransferId, dict[tuple[int, int], tuple[int, str]]
+        ] = {}
+        self._write_cancels: set[TransferId] = set()
+        # Receives a cancel was sent for, and those every rank cancelled.
+        self._write_cancel_sent: set[ReqId] = set()
+        self._write_recvs_cancelled: set[ReqId] = set()
         # P: transfers renewed from admission (on_new_request) until their
         # ACK. After the request finished, renewal stops at the latest when the
         # writer's own bounds (defer_timeout + transfer_timeout) have passed,
@@ -1568,8 +1587,11 @@ class MoRIIOConnectorScheduler:
             and params.get("do_remote_prefill")
             and expects_write
         ):
+            window = self._write_recv_timeout
+            if self._write_cancel:
+                window = min(window, 2 * self._kv_lease_duration)
             self._write_recvs_in_flight.setdefault(
-                request_id, time.monotonic() + self._write_recv_timeout
+                request_id, time.monotonic() + window
             )
         if params.get("do_remote_decode") and self.mode == MoRIIOMode.WRITE:
             local_block_ids: BlockIds = blocks.get_block_ids()
@@ -1857,11 +1879,11 @@ class MoRIIOConnectorScheduler:
                         target_port = remote_notify_port + get_port_offset(
                             _remote_dp_rank_for_port, tp_index, peer_tp_size
                         )
-                        if tp_index == 0 and request_id in self._write_recvs_in_flight:
-                            # Probed when the receive's lease runs out.
-                            self._write_recv_peers[request_id] = (
-                                _notify_host,
-                                target_port,
+                        if request_id in self._write_recvs_in_flight:
+                            # Probed (the first) when the lease runs out, and
+                            # asked to cancel by write_cancel.
+                            self._write_recv_peers.setdefault(request_id, []).append(
+                                (_notify_host, target_port)
                             )
 
                         self.send_notify_block(
@@ -2245,6 +2267,7 @@ class MoRIIOConnectorScheduler:
 
         if not self.is_producer:
             self._num_scheduled_steps += 1
+            meta.write_cancelled, self._write_cancels = self._write_cancels, set()
             return meta
         now = time.monotonic()
         for req_id, deadline in list(self._write_heartbeat_deadlines.items()):
@@ -2589,20 +2612,42 @@ class MoRIIOConnectorScheduler:
             if probe.poll() is not None and now - probe.done_at >= interval:
                 del self._write_probes[peer]
         expired: set[ReqId] = set()
+        # Receives every prefill rank cancelled: fail now; their workers report
+        # them done once failed, which frees the blocks.
+        for req_id in self._write_recvs_cancelled:
+            if self._write_recvs_in_flight.get(req_id) is not None:
+                expired.add(req_id)
+            self._write_cancels.add(self.request_id_to_transfer_id[req_id])
+        self._write_recvs_cancelled.clear()
         for req_id, deadline in self._write_recvs_in_flight.items():
-            if deadline is None or now < deadline:
+            if deadline is None or now < deadline or req_id in expired:
                 continue
-            if req_id in self._write_recvs_renewed:
+            unrenewed = (
+                self._write_cancel
+                and req_id not in self._write_recvs_renewed
+                and req_id not in self._write_cancel_sent
+            )
+            if unrenewed or req_id in self._write_recvs_renewed:
                 step, seen = self._write_recv_expired_at.setdefault(
                     req_id, (self._num_scheduled_steps, now)
                 )
                 if self._num_outputs <= step and now < seen + self._write_recv_timeout:
                     continue
-                still_there = self._prefill_still_there(req_id)
+                still_there = False if unrenewed else self._prefill_still_there(req_id)
                 if still_there is None:
                     continue
                 del self._write_recv_expired_at[req_id]
                 if still_there:
+                    continue
+                if unrenewed:
+                    # Ask, but keep waiting: only a unanimous "never" fails it
+                    # early; otherwise write_recv_timeout (or a lease) applies.
+                    self._write_cancel_sent.add(req_id)
+                    self._send_write_cancel(req_id)
+                    window = min(self._write_recv_timeout, 2 * self._kv_lease_duration)
+                    self._write_recvs_in_flight[req_id] = (
+                        deadline - window + self._write_recv_timeout
+                    )
                     continue
             expired.add(req_id)
             logger.warning(
@@ -2614,11 +2659,75 @@ class MoRIIOConnectorScheduler:
             )
         return expired
 
+    def _send_write_cancel(self, req_id: ReqId) -> None:
+        """Ask every prefill rank of a receive to cancel it. The message
+        follows the allocation on the same socket, and stage 0 forwards it to
+        the later pipeline stages; each rank answers to this rank's notify
+        port."""
+        transfer_id = self.request_id_to_transfer_id.get(req_id)
+        targets = self._write_recv_peers.get(req_id)
+        if transfer_id is None or not targets:
+            return
+        self._write_cancel_votes[transfer_id] = {}
+        message = msgpack.dumps(
+            {
+                "type": "cancel",
+                "transfer_id": transfer_id,
+                "reply_host": self.host_ip,
+                "reply_port": int(self.side_notify_port)
+                + get_port_offset(self.dp_rank, 0, self.tp_size),
+            }
+        )
+        for host, port in targets:
+            path = make_zmq_path("tcp", host, port)
+            try:
+                if path not in self.paths:
+                    self.paths[path] = make_zmq_socket(
+                        ctx=zmq.Context.instance(),
+                        path=path,
+                        socket_type=zmq.DEALER,
+                        bind=False,
+                    )
+                self.paths[path].send(message)
+            except zmq.ZMQError as e:
+                # No votes from that rank: the blocks stay held.
+                logger.warning("MoRI-IO WRITE: cancel to %s failed: %s", path, e)
+
+    def _count_cancel_votes(
+        self, votes: list[tuple[TransferId, tuple[int, int], int, str]]
+    ) -> None:
+        """Free a cancelled receive once every prefill rank (each TP rank the
+        allocation went to, on every pipeline stage) answered "never"; any
+        other or conflicting answer keeps its blocks held."""
+        for transfer_id, sender, writers, answer in votes:
+            tally = self._write_cancel_votes.get(transfer_id)
+            req_id = self.transfer_id_to_request_id.get(transfer_id)
+            targets = self._write_recv_peers.get(req_id) if req_id else None
+            if tally is None or not targets:
+                continue
+            tp_size = len(targets)
+            pp_rank, tp_rank = sender
+            if (
+                answer != "never"
+                or writers % tp_size
+                or not (0 <= pp_rank < writers // tp_size and 0 <= tp_rank < tp_size)
+                or any(w != writers for w, _ in tally.values())
+            ):
+                # Held for good: some rank may write, or the votes disagree.
+                del self._write_cancel_votes[transfer_id]
+                continue
+            tally[sender] = (writers, answer)
+            if len(tally) == writers:
+                del self._write_cancel_votes[transfer_id]
+                assert req_id is not None
+                self._write_recvs_cancelled.add(req_id)
+
     def _prefill_still_there(self, req_id: ReqId) -> bool | None:
         """Whether the prefill of a renewed receive past its lease still
         listens (None: not known yet). If it does, within write_recv_timeout
         of the last heartbeat, the receive waits another 2/3 lease."""
-        peer = self._write_recv_peers.get(req_id)
+        targets = self._write_recv_peers.get(req_id)
+        peer = targets[0] if targets else None
         heard = self._write_recv_heard.get(req_id)
         now = time.monotonic()
         # Only receives P still renews: a written one is on its own deadline.
@@ -2703,6 +2812,12 @@ class MoRIIOConnectorScheduler:
                 self._write_recvs_renewed.pop(req_id, None)
                 self._write_recv_peers.pop(req_id, None)
                 self._write_recv_heard.pop(req_id, None)
+                if (
+                    transfer_id := self.request_id_to_transfer_id.get(req_id)
+                ) is not None:
+                    self._write_cancel_votes.pop(transfer_id, None)
+                self._write_cancel_sent.discard(req_id)
+                self._write_recvs_cancelled.discard(req_id)
                 self._write_recv_expired_at.pop(req_id, None)
                 if self._write_recvs_in_flight.pop(req_id, 0.0) is None:
                     self.unmap_request_id(req_id)
@@ -2711,6 +2826,7 @@ class MoRIIOConnectorScheduler:
                 assert isinstance(worker_meta, MoRIIOConnectorWorkerMetadata)
                 self._failed_read_block_ids_to_zero |= worker_meta.blocks_to_zero
                 self._renew_write_recvs(worker_meta)
+                self._count_cancel_votes(worker_meta.cancel_votes)
             return
 
         if self._wait_for_decode_alloc:
@@ -2883,6 +2999,8 @@ class MoRIIOConnectorWorker:
         # Completions that arrived before transfer_id_to_request_id was populated.
         # Retried each step until the mapping is established.
         self._unmatched_write_completions: set[str] = set()
+        # WRITE consumer: receives reported done by a cancel, while mapped.
+        self._cancelled_write_recvs: set[TransferId] = set()
         self._unmatched_write_failures: OrderedDict[TransferId, None] = OrderedDict()
         # Producer-side READ-mode ACK fan-in. When decode TP is larger than
         # prefill TP, multiple decode ranks can read from one prefill rank and
@@ -2988,6 +3106,14 @@ class MoRIIOConnectorWorker:
         self.engine_id: EngineId = engine_id
 
         self.world_size = get_tensor_model_parallel_world_size()
+        if self.is_producer and self.mode == MoRIIOMode.WRITE:
+            # Every rank answers a decode's cancel for its own writes.
+            self.moriio_wrapper.cancel_handler = self._writer.cancel_unstarted
+            self.moriio_wrapper.writer_rank = (
+                self.pp_rank,
+                self.tp_rank,
+                self.world_size * self.pp_size,
+            )
         self.tp_group = get_tp_group()
 
         # KV Caches and moriio tracking data.
@@ -4046,7 +4172,10 @@ class MoRIIOConnectorWorker:
             }
         else:
             if self.mode == MoRIIOMode.WRITE:
-                fresh = self.moriio_wrapper.pop_finished_write_req_ids()
+                fresh = (
+                    self.moriio_wrapper.pop_finished_write_req_ids()
+                    - self._cancelled_write_recvs
+                )
                 self._written_transfer_ids |= fresh
                 # Accumulate with any completions that arrived before their
                 # transfer_id was registered in transfer_id_to_request_id.
@@ -4081,7 +4210,10 @@ class MoRIIOConnectorWorker:
         if self.mode == MoRIIOMode.WRITE and not self.is_producer:
             pending = self._unmatched_write_failures
             mapping = self.transfer_id_to_request_id
-            for transfer_id in self.moriio_wrapper.pop_failed_write_req_ids():
+            for transfer_id in (
+                self.moriio_wrapper.pop_failed_write_req_ids()
+                - self._cancelled_write_recvs
+            ):
                 pending[transfer_id] = None
                 self._written_transfer_ids.add(transfer_id)
             for transfer_id in [t for t in pending if t in mapping]:
@@ -4293,16 +4425,40 @@ class MoRIIOConnectorWorker:
                 wrapper.new_allocated_transfer_ids = []
         renewed: set[TransferId] = set()
         written: set[TransferId] = set()
+        votes: list[tuple[TransferId, tuple[int, int], int, str]] = []
         if self.mode == MoRIIOMode.WRITE and not self.is_producer:
             renewed = self.moriio_wrapper.pop_heartbeat_transfer_ids()
             written, self._written_transfer_ids = self._written_transfer_ids, set()
-        if not (self._failed_read_block_ids_to_zero or allocated or renewed or written):
+            votes = self.moriio_wrapper.pop_cancel_votes()
+        if not (
+            self._failed_read_block_ids_to_zero
+            or allocated
+            or renewed
+            or written
+            or votes
+        ):
             return None
         blocks_to_zero = self._failed_read_block_ids_to_zero
         self._failed_read_block_ids_to_zero = set()
         return MoRIIOConnectorWorkerMetadata(
-            blocks_to_zero, allocated, renewed, written
+            blocks_to_zero, allocated, renewed, written, votes
         )
+
+    def _cancel_write_recvs(self, transfer_ids: set[TransferId]) -> None:
+        """Report receives every prefill rank cancelled as done, once: a later
+        write_done or write_failed for them is dropped."""
+        if not transfer_ids:
+            return
+        # Kept while mapped, so a late report cannot count it twice.
+        self._cancelled_write_recvs &= self.transfer_id_to_request_id.keys()
+        wrapper = self.moriio_wrapper
+        with wrapper.lock:
+            for transfer_id in transfer_ids:
+                if not wrapper._is_transfer_terminal_locked(transfer_id):
+                    wrapper._mark_transfer_terminal_locked(transfer_id)
+                    wrapper._write_done_senders.pop(transfer_id, None)
+                    self._unmatched_write_completions.add(transfer_id)
+                    self._cancelled_write_recvs.add(transfer_id)
 
     def _send_write_heartbeats(self, metadata: MoRIIOConnectorMetadata) -> None:
         """Renew this engine's WRITE transfers on their decodes: one message
@@ -4386,9 +4542,7 @@ class MoRIIOConnectorWorker:
             if meta.transfer_state is not None:
                 if meta.transfer_state.cancelled:
                     continue
-            elif supports_zero_submit_abort(
-                self.world_size, meta.tp_size, self.pp_size
-            ) and not self._writer.bind_transfer(meta):
+            elif not self._writer.bind_transfer(meta):
                 continue
             # we only need to check if dp0 in rank
             remote_engine_id = (
@@ -4672,6 +4826,7 @@ class MoRIIOConnectorWorker:
             self.moriio_wrapper.async_wait_reqid()
             return
         if self.mode == MoRIIOMode.WRITE:
+            self._cancel_write_recvs(metadata.write_cancelled)
             return
         self._unzeroed_read_block_ids = metadata.unzeroed_read_block_ids
 

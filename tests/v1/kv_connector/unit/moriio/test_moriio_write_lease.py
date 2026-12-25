@@ -63,23 +63,35 @@ class _Decode(_TimeoutDecode):
         saved=None,
         heartbeat=(),
         written=(),
+        votes=(),
     ):
         """One engine step; TP rank 0 also reports the heartbeats it received
         and the transfers whose writers all reported."""
         out = self.scheduler.schedule()
         scheduled = [self.scheduler.requests[i] for i in out.num_scheduled_tokens]
+        # Every decode worker reports a receive all prefill ranks cancelled.
+        connector = self.scheduler.connector
+        assert isinstance(connector, moriio_connector.MoRIIOConnector)
+        assert connector.connector_scheduler is not None
+        meta = out.kv_connector_metadata
+        assert isinstance(meta, MoRIIOConnectorMetadata)
+        mapping = connector.connector_scheduler.transfer_id_to_request_id
+        cancelled = {mapping[t] for t in meta.write_cancelled}
         outputs = [
             create_model_runner_output(
                 scheduled,
                 finished_sending=saved,
-                finished_recving=set(write_done) if rank in ranks else None,
+                finished_recving=(set(write_done) if rank in ranks else set())
+                | cancelled
+                or None,
                 kv_connector_worker_meta=(
                     MoRIIOConnectorWorkerMetadata(
                         set(),
                         heartbeat_transfer_ids=set(heartbeat),
                         written_transfer_ids=set(written),
+                        cancel_votes=list(votes),
                     )
-                    if (heartbeat or written) and rank == 0
+                    if (heartbeat or written or votes) and rank == 0
                     else None
                 ),
             )
@@ -523,3 +535,133 @@ def test_prefill_worker_sends_batched_heartbeats(monkeypatch, role):
         for sock in worker._write_heartbeat_socks.values():
             sock.close(linger=0)
         decode.close(linger=0)
+
+
+class _Sock:
+    def __init__(self, sent):
+        self._sent = sent
+
+    def send(self, data):
+        self._sent.append(msgpack.loads(data))
+
+
+@pytest.fixture
+def cancel(decode, monkeypatch):
+    """A decode with write_cancel and write_recv_timeout well above two
+    leases, recording the cancels it sends."""
+    connector = decode.scheduler.connector.connector_scheduler
+    connector._write_cancel = True
+    connector._write_recv_timeout = 300.0
+    sent: list[dict] = []
+    monkeypatch.setattr(
+        moriio_connector, "make_zmq_socket", lambda **kwargs: _Sock(sent)
+    )
+    return decode, sent
+
+
+def _unclaimed(decode, transfer_id="a"):
+    """A receive no heartbeat renewed within two leases: the prefill ranks
+    are asked to cancel it, and it keeps waiting."""
+    request = decode.add(transfer_id)
+    decode.clock.now += 2 * LEASE_S
+    for _ in range(3):
+        decode.step()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    return request
+
+
+def test_cancel_frees_once_every_prefill_rank_never_wrote(cancel):
+    """The router's prefill leg was lost: after two leases every prefill rank
+    is asked to cancel; once all of them answered that they never started,
+    the request fails and its blocks come back."""
+    decode, sent = cancel
+    free_before = decode.pool.get_num_free_blocks()
+    request = _unclaimed(decode)
+    held = decode.pool.get_num_free_blocks()
+    assert [m["type"] for m in sent] == ["cancel"] and sent[0]["transfer_id"] == "a"
+    decode.step(votes=[("a", (0, 0), 2, "never")])
+    decode.step()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert decode.pool.get_num_free_blocks() == held
+    decode.step(votes=[("a", (1, 0), 2, "never")])
+    decode.step()
+    decode.step()
+    assert request.status == RequestStatus.FINISHED_ERROR
+    assert request.request_id not in decode.scheduler.requests
+    assert decode.pool.get_num_free_blocks() == free_before
+
+
+@pytest.mark.parametrize(
+    "votes",
+    [
+        [("a", (0, 0), 2, "never"), ("a", (1, 0), 2, "started")],  # fan-in
+        [("a", (0, 0), 1, "unknown")],  # ended, or a restarted prefill
+        [("a", (0, 0), 2, "never"), ("a", (1, 0), 1, "never")],  # conflict
+        [("a", (0, 3), 1, "never")],  # not a rank the allocation went to
+        [],  # no answer (dead prefill)
+    ],
+)
+def test_cancel_without_a_unanimous_never_waits_and_keeps_the_blocks(cancel, votes):
+    """Without a unanimous "never" nothing changes: the request waits until
+    write_recv_timeout and then fails with its blocks held."""
+    decode, sent = cancel
+    request = _unclaimed(decode)
+    held = decode.pool.get_num_free_blocks()
+    for vote in votes:
+        decode.step(votes=[vote])
+    decode.step(votes=[("a", (1, 0), 2, "never")])
+    for _ in range(3):
+        decode.step()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    decode.clock.now += 300.0
+    assert decode.steps_until_finished(request) is not None
+    assert request.status == RequestStatus.FINISHED_ERROR
+    for _ in range(3):
+        decode.step()
+    assert decode.pool.get_num_free_blocks() == held
+    assert len(sent) == 1
+
+
+def test_started_prefill_with_a_late_first_heartbeat_completes(cancel):
+    """P started writing but its first heartbeat is late (a long first step,
+    an older P, a lost message): the request is served as on main."""
+    decode, sent = cancel
+    request = _unclaimed(decode)
+    decode.step(votes=[("a", (0, 0), 1, "started")])
+    decode.clock.now += INTERVAL_S
+    decode.step(heartbeat={"a"})
+    decode.step({request.request_id})
+    decode.step()
+    assert request.status == RequestStatus.RUNNING
+
+
+def test_renewed_receive_is_never_cancelled(cancel):
+    decode, sent = cancel
+    request = decode.add("a")
+    for _ in range(int(3 * LEASE_S / INTERVAL_S)):
+        decode.clock.now += INTERVAL_S
+        decode.step(heartbeat={"a"})
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert sent == []
+
+
+def test_first_heartbeat_in_the_step_of_the_cancel_deadline_counts(cancel):
+    decode, sent = cancel
+    request = decode.add("a")
+    decode.clock.now += 2 * LEASE_S + 1
+    decode.step(heartbeat={"a"})
+    for _ in range(3):
+        decode.step()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert sent == []
+
+
+def test_without_write_cancel_an_unrenewed_receive_waits_write_recv_timeout(
+    decode,
+):
+    decode.scheduler.connector.connector_scheduler._write_recv_timeout = 300.0
+    request = decode.add("a")
+    decode.clock.now += 2 * LEASE_S + 1
+    for _ in range(3):
+        decode.step()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS

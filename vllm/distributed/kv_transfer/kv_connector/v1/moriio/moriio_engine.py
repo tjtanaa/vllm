@@ -3,7 +3,7 @@
 import threading
 import time
 from collections import OrderedDict, defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from math import ceil
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Any
@@ -193,14 +193,13 @@ class MoRIIOWriter:
                 return False
             if task.layer_name in self._scheduled_layers[task.transfer_id]:
                 return False
-            if supports_zero_submit_abort(
-                self.worker.world_size, task.remote_tp_size or 0, self.worker.pp_size
-            ):
-                task.transfer_state = self._transfer_states.setdefault(
-                    task.transfer_id, task.transfer_state or WriteTransferState()
-                )
-                if task.transfer_state.cancelled:
-                    return False
+            # Every task of a transfer shares one submission gate (see
+            # cancel_unstarted); abort_before_write has its own admission.
+            task.transfer_state = self._transfer_states.setdefault(
+                task.transfer_id, task.transfer_state or WriteTransferState()
+            )
+            if task.transfer_state.cancelled:
+                return False
             self._scheduled_layers[task.transfer_id].add(task.layer_name)
             self._scheduled_writes[task.transfer_id] += 1
         self._write_task_q.put(task)
@@ -439,10 +438,8 @@ class MoRIIOWriter:
     ) -> None:
         """Drop a transfer's write state, unless `owner` no longer holds it."""
         with self._write_state_lock:
-            if owner is not None and self._transfer_states.get(transfer_id) not in (
-                None,
-                owner,
-            ):
+            current = self._transfer_states.get(transfer_id)
+            if owner is not None and current is not None and current is not owner:
                 return
             self._scheduled_writes.pop(transfer_id, None)
             self._scheduled_layers.pop(transfer_id, None)
@@ -456,6 +453,39 @@ class MoRIIOWriter:
         wrapper = self.worker.moriio_wrapper
         with wrapper.lock:
             return wrapper._is_transfer_terminal_locked(transfer_id)
+
+    def cancel_unstarted(self, transfer_id: TransferId) -> str:
+        """The decode asks to cancel a transfer it heard nothing about.
+
+        "never": this rank holds the decode's allocation and no submit
+        started; the allocation is dropped, so this rank can never write the
+        transfer, and its source blocks are released. "started": a submit
+        started. "unknown": no allocation (the transfer ended or never had
+        one, or this is a restarted process); absence never means "never".
+        """
+        wrapper = self.worker.moriio_wrapper
+        with self._write_state_lock:
+            state = self._transfer_states.get(transfer_id)
+            with wrapper.lock:
+                info = wrapper.done_remote_allocate_req_dict.get(transfer_id)
+                if wrapper._is_transfer_terminal_locked(transfer_id) or info is None:
+                    return "unknown"
+                if (state is not None and state.submit_started) or (
+                    info.completion_notified
+                ):
+                    return "started"
+                if state is not None:
+                    # Queued tasks keep this object; the transfer forgets it.
+                    state.cancelled = True
+                    del self._transfer_states[transfer_id]
+                wrapper.done_remote_allocate_req_dict.pop(transfer_id)
+                wrapper._mark_transfer_terminal_locked(transfer_id)
+                wrapper.done_req_ids.append(MoRIIOTransferAck(transfer_id))
+            self._scheduled_writes.pop(transfer_id, None)
+            self._scheduled_layers.pop(transfer_id, None)
+            self._sealed_writes.pop(transfer_id, None)
+            self._unconnected.discard(transfer_id)
+        return "never"
 
     def _mark_request_done(self, transfer_id: str) -> None:
         """Release a failed transfer's source blocks exactly once.
@@ -621,6 +651,9 @@ class MoRIIOWriter:
                     request_info.transfer_statuses.extend(statuses)
                     request_info.bytes_written += sum(plan.transfer_sizes)
 
+        # A transfer cancelled after this task passed its checks wrote nothing.
+        if task.transfer_state is not None and task.transfer_state.cancelled:
+            return
         # Finalize if all layers complete
         self._mark_write_done(task.transfer_id, request_info)
 
@@ -1057,8 +1090,14 @@ class MoRIIOWrapper:
         self.done_remote_allocate_req_dict: dict[TransferId, RemoteAllocInfo] = {}
         self.done_write_cache_req_ids: list[str] = []
         self.failed_write_cache_req_ids: list[str] = []
-        # WRITE consumer: transfers a prefill renewed since the last step.
+        # WRITE consumer: transfers a prefill renewed since the last step, and
+        # the prefill ranks' answers to cancels: (transfer, sender, writers,
+        # answer).
         self.heartbeat_transfer_ids: set[TransferId] = set()
+        self.cancel_votes: list[tuple[TransferId, tuple[int, int], int, str]] = []
+        # WRITE producer: answers a decode's cancel (MoRIIOWriter).
+        self.cancel_handler: Callable[[TransferId], str] | None = None
+        self.writer_rank: tuple[int, int, int] = (0, 0, 1)  # pp, tp, writers
         # Writers that reported, per transfer whose writers are not all in, and
         # whether one of them failed.
         self._write_done_senders: dict[TransferId, tuple[set[Any], bool]] = {}
@@ -1397,6 +1436,10 @@ class MoRIIOWrapper:
             self._handle_release_message(data)
         elif message_type == "heartbeat":
             self._handle_heartbeat_message(data)
+        elif message_type == "cancel":
+            self._handle_cancel_message(data)
+        elif message_type == "cancel_vote":
+            self._handle_cancel_vote_message(data)
         else:
             raise MoRIIOError(f"Unhandled structured message type: {message_type}")
 
@@ -1490,6 +1533,61 @@ class MoRIIOWrapper:
             offers = self.new_heartbeat_offers or []
             self.new_heartbeat_offers = []
         return offers
+
+    def _handle_cancel_message(self, data: dict) -> None:
+        """A decode cancels a transfer it heard nothing about: answer for
+        this rank, to the reply address in the message."""
+        transfer_id, host, port = (
+            data.get(k) for k in ("transfer_id", "reply_host", "reply_port")
+        )
+        handler = self.cancel_handler
+        if (
+            handler is None
+            or not isinstance(transfer_id, str)
+            or not isinstance(host, str)
+            or not isinstance(port, int)
+        ):
+            return
+        answer = handler(transfer_id)
+        pp_rank, tp_rank, writers = self.writer_rank
+        try:
+            self.send_notify(
+                transfer_id,
+                host,
+                port,
+                message_type="cancel_vote",
+                message_fields={
+                    "sender": [pp_rank, tp_rank],
+                    "num_writers": writers,
+                    "answer": answer,
+                },
+            )
+        except Exception:
+            # No vote: the decode keeps the blocks held.
+            logger.exception("Failed to answer the cancel of %s", transfer_id)
+
+    def _handle_cancel_vote_message(self, data: dict) -> None:
+        transfer_id, sender = data.get("transfer_id"), data.get("sender")
+        writers, answer = data.get("num_writers"), data.get("answer")
+        if (
+            get_role() == ROLE.PRODUCER
+            or not isinstance(transfer_id, str)
+            or not (isinstance(sender, list) and len(sender) == 2)
+            or not all(isinstance(r, int) for r in sender)
+            or not isinstance(writers, int)
+            or answer not in ("never", "started", "unknown")
+        ):
+            return
+        with self.lock:
+            if len(self.cancel_votes) < _MAX_PENDING_HEARTBEATS:
+                self.cancel_votes.append(
+                    (transfer_id, (sender[0], sender[1]), writers, answer)
+                )
+
+    def pop_cancel_votes(self) -> list[tuple[TransferId, tuple[int, int], int, str]]:
+        with self.lock:
+            votes, self.cancel_votes = self.cancel_votes, []
+        return votes
 
     def pop_heartbeat_transfer_ids(self) -> set[TransferId]:
         with self.lock:

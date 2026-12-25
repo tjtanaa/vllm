@@ -306,3 +306,122 @@ def test_unallocated_abort_without_peer_can_finish_locally():
     metadata = scheduler.schedule().kv_connector_metadata
     assert isinstance(metadata, MoRIIOConnectorMetadata)
     assert not metadata.reqs_to_abort
+
+
+def test_cancel_before_any_submit_drops_the_allocation_for_good():
+    """'never' only while the rank holds the decode's allocation and nothing
+    was submitted; the transfer can then never be written, and its source
+    blocks are released."""
+    h = _setup()
+    assert h.writer.cancel_unstarted("transfer") == "never"
+    assert "transfer" not in h.wrapper.done_remote_allocate_req_dict
+    assert _acks(h) == ["transfer"]
+    assert not h.writer.schedule_write(h.task)
+    assert h.attempts == []
+
+
+def test_cancel_during_the_first_submit_answers_started():
+    h = _setup()
+    answers = []
+    h.controls.on_submit = lambda: answers.append(h.writer.cancel_unstarted("transfer"))
+    _run(h)
+    assert answers == ["started"] and h.attempts == ["WRITE"]
+
+
+def test_cancel_racing_the_first_submit_has_one_winner():
+    for _ in range(50):
+        h = _setup()
+        assert h.writer.schedule_write(h.task)
+        task = h.writer._write_task_q.get_nowait()
+        with ThreadPoolExecutor(2) as pool:
+            ran = pool.submit(h.writer._execute_write_task, task)
+            answer = pool.submit(h.writer.cancel_unstarted, "transfer").result()
+            ran.result()
+        assert (answer == "never") == (h.attempts == []), (answer, h.attempts)
+
+
+def test_queued_task_of_a_cancelled_transfer_writes_and_reports_nothing():
+    h = _setup()
+    assert h.writer.schedule_write(h.task)
+    task = h.writer._write_task_q.get_nowait()
+    assert h.writer.cancel_unstarted("transfer") == "never"
+    h.writer._execute_write_task(task)
+    assert h.attempts == []
+    assert [n for n in h.notifications if n[1] == "write_done"] == []
+
+
+def test_cancel_without_the_allocation_is_unknown():
+    """A transfer that ended (its allocation is dropped on every end path,
+    here a failure after a submit, whose writes may still be in flight) or
+    that this process never got an allocation for: never 'never'."""
+    h = _setup()
+    _run(h)
+    assert h.writer.cancel_unstarted("transfer") == "started"
+    h.writer._mark_request_done("transfer")
+    assert h.writer.cancel_unstarted("transfer") == "unknown"
+    assert _setup().writer.cancel_unstarted("other") == "unknown"
+
+
+def test_prefill_listener_answers_a_cancel_with_its_rank(monkeypatch):
+    monkeypatch.setattr(moriio_engine, "get_role", lambda: ROLE.PRODUCER)
+    h = _setup()
+    sent = []
+    vars(h.wrapper).update(
+        cancel_handler=h.writer.cancel_unstarted,
+        writer_rank=(1, 0, 4),
+        send_notify=lambda tid, host, port, message_type, message_fields: sent.append(
+            (tid, host, port, message_type, message_fields)
+        ),
+    )
+    h.wrapper._handle_message(
+        msgpack.dumps(
+            {
+                "type": "cancel",
+                "transfer_id": "transfer",
+                "reply_host": "10.0.0.9",
+                "reply_port": 7500,
+            }
+        )
+    )
+    assert sent == [
+        (
+            "transfer",
+            "10.0.0.9",
+            7500,
+            "cancel_vote",
+            {"sender": [1, 0], "num_writers": 4, "answer": "never"},
+        )
+    ]
+
+
+def test_cancel_after_an_empty_plan_completion_answers_started():
+    h = _setup()
+    h.allocation.completion_notified = True
+    assert h.writer.cancel_unstarted("transfer") == "started"
+    assert "transfer" in h.wrapper.done_remote_allocate_req_dict
+
+
+def test_decode_worker_never_reports_a_cancelled_receive_twice(monkeypatch):
+    """Even after the terminal history forgot it, a late write_failed for a
+    cancelled receive (a request that reached P later) is not reported
+    while the receive is still mapped (e.g. waiting on another connector)."""
+    monkeypatch.setattr(moriio_engine, "get_role", lambda: ROLE.CONSUMER)
+    worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
+    vars(worker).update(
+        mode=MoRIIOMode.WRITE,
+        is_producer=False,
+        moriio_wrapper=MoRIIOWrapper(),
+        transfer_id_to_request_id={"t": "req"},
+        _unmatched_write_completions=set(),
+        _unmatched_write_failures={},
+        _failed_sync_recving=set(),
+        _written_transfer_ids=set(),
+        _cancelled_write_recvs=set(),
+    )
+    worker._cancel_write_recvs({"t"})
+    assert worker.get_finished()[1] == {"req"}
+    worker.moriio_wrapper._terminal_transfer_ids.clear()
+    worker.moriio_wrapper._handle_message(
+        msgpack.dumps({"type": "write_failed", "transfer_id": "t"})
+    )
+    assert worker.get_transfer_results().finished_recving == set()

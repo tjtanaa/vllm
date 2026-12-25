@@ -104,6 +104,7 @@ def _worker(wrapper):
     worker.transfer_id_to_request_id = {}
     worker._unmatched_write_completions = set()
     worker._written_transfer_ids = set()
+    worker._cancelled_write_recvs = set()
     return worker
 
 

@@ -676,6 +676,10 @@ class MoRIIOConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     # another connector).
     heartbeat_transfer_ids: set[TransferId] = field(default_factory=set)
     written_transfer_ids: set[TransferId] = field(default_factory=set)
+    # WRITE consumer: prefill ranks' answers to cancels (write_cancel).
+    cancel_votes: list[tuple[TransferId, tuple[int, int], int, str]] = field(
+        default_factory=list
+    )
 
     def aggregate(
         self, other: KVConnectorWorkerMetadata
@@ -686,6 +690,7 @@ class MoRIIOConnectorWorkerMetadata(KVConnectorWorkerMetadata):
             self.allocated_transfer_ids | other.allocated_transfer_ids,
             self.heartbeat_transfer_ids | other.heartbeat_transfer_ids,
             self.written_transfer_ids | other.written_transfer_ids,
+            self.cancel_votes + other.cancel_votes,
         )
 
 
@@ -702,6 +707,9 @@ class MoRIIOConnectorMetadata(KVConnectorMetadata):
         # hosts and per-pod DP size, and transfers to stop renewing.
         self.heartbeat_start: dict[TransferId, tuple[list[str], int]] = {}
         self.heartbeat_stop: set[TransferId] = set()
+        # WRITE consumer: receives that every prefill rank cancelled before
+        # writing them, which every decode worker reports done.
+        self.write_cancelled: set[TransferId] = set()
 
     def __repr__(self):
         return (

@@ -630,7 +630,7 @@ def test_refused_write_handshake_fails_the_request_on_every_decode_rank(
             transfer_sizes=[64]
         )
 
-        def do_layer_write(plan, sessions):
+        def do_layer_write(plan, sessions, state=None):
             written.append(sessions)
             return []
 

@@ -769,6 +769,7 @@ def test_write_failed_is_reported_as_failed_recving_on_owning_rank():
         _unmatched_write_failures=OrderedDict(),
         _failed_sync_recving=set(),
         _written_transfer_ids=set(),
+        _cancelled_write_recvs=set(),
         get_finished=lambda: (set(), set()),
     )
 
