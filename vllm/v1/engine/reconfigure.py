@@ -86,14 +86,18 @@ def _check_matched(acks: Acks) -> None:
 
 def _check_ran(acks: Acks) -> None:
     for reports in zip(*(ack["code"] for ack in acks), strict=True):
-        ran = [
-            any(any(counts.values()) for counts in report["ran"].values())
-            for report in reports
-            if report["matched"]
-        ]
-        # A module runs wherever it exists. A function exists on every rank, but
-        # a pipeline stage may have no use for it.
-        if not (all(ran) if reports[0]["kind"] == "forward" else any(ran)):
+        if reports[0]["kind"] == "forward":
+            # A module runs wherever it exists.
+            ran = all(
+                any(any(counts.values()) for counts in report["ran"].values())
+                for report in reports
+                if report["matched"]
+            )
+        else:
+            # Warm-up counts too: `verify` prepares no inputs and samples nothing.
+            # A pipeline stage may have no use for a function.
+            ran = any(any(report["hits"].values()) for report in reports)
+        if not ran:
             raise RuntimeError(f"The engine did not run {reports[0]['target']!r}")
 
 
@@ -162,7 +166,7 @@ async def reconfigure(
         seconds["pause"] = time.perf_counter() - paused_at
         try:
             await timed("swap")
-            _check_ran(await timed("verify"))
+            await timed("verify")
             await timed("recapture")
             acks = await timed("verify")
             _check_ran(acks)

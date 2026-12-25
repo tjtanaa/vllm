@@ -243,15 +243,15 @@ def test_refused_before_the_pause(client, worker, modules, code):
 def test_rollback_to_the_previous_change(client, worker, modules):
     client.put(("forward", "layers.*", ONE))
     client.calls.clear()
-    # `verify` fails: the new forward raises, or nothing calls the function.
-    for code in (
-        ("forward", "layers.*", CRASH),
-        ("python", "hr_lib:function", FUNCTION),
+    warm_up = [*SWAP, "recapture", "verify"]
+    for code, steps in (
+        (("forward", "layers.*", CRASH), SWAP),
+        (("python", "hr_lib:function", FUNCTION), warm_up),  # Nothing calls it.
     ):
         with pytest.raises(reconfigure.ReconfigureError) as e:
             client.put(code)
         assert e.value.serving
-        assert client.calls == [*SWAP, "rollback", "recapture", "resume"]
+        assert client.calls == [*steps, "rollback", "recapture", "resume"]
         assert worker.model() == 2
         assert hot_reload._state(worker).revision == 1
         client.calls.clear()

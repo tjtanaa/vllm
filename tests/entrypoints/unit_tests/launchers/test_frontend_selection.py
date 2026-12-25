@@ -125,6 +125,13 @@ def stub(monkeypatch):
         ),
         (
             "auto",
+            ["--enable-reconfigure"],
+            TEXT,
+            "unreached",
+            FrontendDecision("python", "auto", "reconfigure"),
+        ),
+        (
+            "auto",
             [],
             POOLING,
             "unreached",

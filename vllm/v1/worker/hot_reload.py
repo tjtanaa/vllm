@@ -273,7 +273,8 @@ def _refresh_triton_kernels() -> set[Any]:
     # Objects frozen after startup are invisible to `gc.get_objects`.
     gc.unfreeze()
     objects = gc.get_objects()
-    kernels = [o for o in objects if isinstance(o, JITFunction) and o.hash]
+    # Inductor strips the function off its own kernels, which inline no others.
+    kernels = [o for o in objects if isinstance(o, JITFunction) and o.hash and o.fn]
     old_keys = [kernel.hash for kernel in kernels]
     for kernel in kernels:
         kernel.hash = None
@@ -286,9 +287,9 @@ def _refresh_triton_kernels() -> set[Any]:
         kernel.device_caches.clear()
     for tuner in (o for o in objects if isinstance(o, Autotuner)):
         fn = tuner.fn
-        while not isinstance(fn, JITFunction):
+        while fn is not None and not isinstance(fn, JITFunction):
             fn = fn.fn
-        if fn in changed:
+        if any(fn is kernel for kernel in changed):
             tuner.cache.clear()
     return changed
 
