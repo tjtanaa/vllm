@@ -398,13 +398,14 @@ def verify(worker: "Worker") -> dict[str, Any]:
     runner = worker.model_runner
     ran: list[dict[str, dict[str, int]]] = [{} for _ in patches]
     batches = {
-        "prefill": (min(runner.max_num_tokens, 64), False),
-        "decode": (runner.decode_query_len, True),
+        # One request: several of one token each would be a decode batch.
+        "prefill": (min(runner.max_num_tokens, 64), {"num_reqs": 1}),
+        "decode": (runner.decode_query_len, {"uniform_decode": True}),
     }
     with jit_monitor.suspend(), preserve_serving_state(runner):
-        for name, (num_tokens, uniform_decode) in batches.items():
+        for name, (num_tokens, options) in batches.items():
             before = [patch.hits.read() for patch in patches]
-            runner._dummy_run(num_tokens, uniform_decode=uniform_decode, skip_eplb=True)
+            runner._dummy_run(num_tokens, skip_eplb=True, **options)
             torch.accelerator.synchronize()
             for patch, old, counts in zip(patches, before, ran, strict=True):
                 new = patch.hits.read()

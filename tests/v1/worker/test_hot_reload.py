@@ -279,7 +279,7 @@ def test_waits_for_requests_with_a_kv_connector(client):
 
 def test_refuses_a_forward_that_decode_does_not_run(client, worker):
     dummy_run = worker.model_runner._dummy_run
-    worker.model_runner._dummy_run = lambda *args, uniform_decode, **kwargs: (
+    worker.model_runner._dummy_run = lambda *args, uniform_decode=False, **kwargs: (
         None if uniform_decode else dummy_run()
     )
     with pytest.raises(reconfigure.ReconfigureError, match="did not run"):

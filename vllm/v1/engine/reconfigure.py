@@ -186,7 +186,10 @@ async def reconfigure(client: AsyncLLM, request: ReconfigureRequest) -> dict[str
         raise ReconfigureError(str(e), serving=True) from e
     finally:
         if serving:
-            await client.resume_generation()
+            try:
+                await client.resume_generation()
+            except Exception as e:
+                raise ReconfigureError(f"Cannot resume: {e}", serving=False) from e
             seconds["downtime"] = time.perf_counter() - paused_at
     return result("applied")
 
