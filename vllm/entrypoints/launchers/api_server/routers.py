@@ -48,7 +48,7 @@ def register_api_routers(
 
         register_vllm_dev_api_routers(app)
 
-        if model_config is not None and model_config.hot_reload_dir is not None:
+        if model_config is not None and model_config.enable_reconfigure:
             from vllm.entrypoints.serve.dev.engine.api_router import (
                 attach_router as attach_engine_router,
             )

@@ -410,11 +410,10 @@ class ModelConfig:
     enable_sleep_mode: bool = False
     """Enable sleep mode for the engine (only cuda and
     hip platforms are supported)."""
-    hot_reload_dir: str | None = None
-    """Directory of the Python files that `PUT /v1/admin/engine` may run in the
-    workers, to replace model or kernel code without a restart. Experimental,
-    needs `VLLM_SERVER_DEV_MODE=1`. Whoever can write to it and reach the server
-    can run any code."""
+    enable_reconfigure: bool = False
+    """Let `PUT /v1/admin/engine` replace model and kernel code in the running
+    engine. Experimental, needs `VLLM_SERVER_DEV_MODE=1`. Whoever can reach the
+    server can then run any code in it."""
     sleep_preserve_parameter_names: list[str] = field(default_factory=list)
     """Parameter-name globs to preserve across level-2 sleep.
     Use target globs for frozen Engram table weights and scales omitted by the
@@ -559,7 +558,7 @@ class ModelConfig:
             "skip_mm_profiling",
             "mm_ipc_gpu_memory_gb",
             "checkpoint_prepare_on_startup",
-            "hot_reload_dir",
+            "enable_reconfigure",
             "masked_token_ids",
         }
 

@@ -3,12 +3,12 @@
 """Live reconfiguration: the worker steps and the order they run in."""
 
 import asyncio
-import hashlib
 import importlib
 import sys
 from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
 
+import msgspec
 import pytest
 import torch
 import torch.nn as nn
@@ -30,6 +30,9 @@ FUNCTION = """
 def make_function(original):
     return lambda x: original(x) * 10
 """
+ONE, TWO = FORWARD.format(1), FORWARD.format(2)
+BAD = "def make_forward(original, module):\n    raise ValueError('no')"
+CRASH = "def make_forward(original, module):\n    return lambda x: 1 / 0"
 
 
 class Layer(nn.Module):
@@ -87,13 +90,10 @@ def modules(monkeypatch):
 class Client:
     """An engine client with one engine core and one worker."""
 
-    def __init__(self, worker, hot_reload_dir):
+    def __init__(self, worker):
         self.worker = worker
         self.calls = []
-        self.vllm_config = SimpleNamespace(
-            model_config=SimpleNamespace(hot_reload_dir=str(hot_reload_dir)),
-            kv_transfer_config=None,
-        )
+        self.vllm_config = SimpleNamespace(kv_transfer_config=None)
 
     async def call_live_change(self, name, step, args):
         self.calls.append(step)
@@ -113,37 +113,33 @@ class Client:
         self.calls.append("resume")
 
     def put(self, *code, **kwargs):
-        code = [reconfigure.CodeTarget(*item) for item in code]
-        request = reconfigure.ReconfigureRequest(code, **kwargs)
+        fields = ("kind", "target", "source")
+        spec = {"code": [dict(zip(fields, item, strict=True)) for item in code]}
+        request = msgspec.convert(
+            {"spec": spec, **kwargs}, reconfigure.ReconfigureRequest
+        )
         return asyncio.run(reconfigure.reconfigure(self, request))
 
 
 @pytest.fixture
-def client(worker, tmp_path):
-    for name, source in {
-        "one": FORWARD.format(1),
-        "two": FORWARD.format(2),
-        "function": FUNCTION,
-        "bad": "def make_forward(original, module):\n    raise ValueError('no')",
-        "crash": "def make_forward(original, module):\n    return lambda x: 1 / 0",
-    }.items():
-        (tmp_path / f"{name}.py").write_text(source)
-    return Client(worker, tmp_path)
+def client(worker):
+    return Client(worker)
 
 
 STEPS = ["prepare", "pause:keep", "swap", "recapture", "verify", "resume"]
 
 
 def test_swap_replace_and_restore(client, worker):
-    result = client.put(("forward", "layers.*", "one.py"))
+    result = client.put(("forward", "layers.*", ONE))
     assert client.calls == STEPS
+    assert (result["status"], result["revision"]) == ("applied", 1)
     assert worker.model() == 2
     [change] = result["workers"][0]["code"]
     assert change["matched"] == 2
     assert change["ran"]["decode"] == {"host": 2, "device": 2}
 
     # The next set replaces this one; it does not stack on top of it.
-    client.put(("forward", "layers.1", "two.py"))
+    client.put(("forward", "layers.1", TWO))
     assert worker.model() == 2
     client.put()
     assert worker.model() == 0
@@ -155,7 +151,7 @@ def test_python_function_is_replaced_in_every_importer(client, worker, modules):
     stock = lib.function
     model = worker.model_runner.get_model()
     model.layers[0].forward = lambda x: user.function(x)
-    client.put(("python", "hr_lib:function", "function.py"))
+    client.put(("python", "hr_lib:function", FUNCTION))
     assert lib.function(1) == user.function(1) == 20
     client.put()
     assert lib.function is stock
@@ -167,8 +163,8 @@ def test_stock_is_restored_after_a_change_of_alias(client, worker, modules):
     stock = lib.function
     model = worker.model_runner.get_model()
     model.layers[0].forward = lambda x: user.function(x)
-    client.put(("python", "hr_lib:function", "function.py"))
-    client.put(("python", "hr_user:function", "function.py"))
+    client.put(("python", "hr_lib:function", FUNCTION))
+    client.put(("python", "hr_user:function", FUNCTION))
     assert lib.function(1) == user.function(1) == 20
     client.put()
     assert lib.function is stock
@@ -183,8 +179,14 @@ def test_unsupported_engine_is_refused_before_the_pause(client, worker):
     assert client.calls == ["prepare"]
 
 
+def test_change_above_max_level_is_refused(client):
+    with pytest.raises(reconfigure.ReconfigureError, match="L2"):
+        client.put(max_level="L1")
+    assert not client.calls
+
+
 def test_dry_run_does_not_pause(client, worker):
-    client.put(("forward", "layers.*", "one.py"), dry_run=True)
+    client.put(("forward", "layers.*", ONE), dry_run=True)
     assert client.calls == ["prepare"]
     assert worker.model() == 0
 
@@ -192,15 +194,14 @@ def test_dry_run_does_not_pause(client, worker):
 @pytest.mark.parametrize(
     "code",
     [
-        [("forward", "layers.*", "bad.py")],
-        [("forward", "nothing.*", "one.py")],
-        [("forward", "layers.*", "one.py", "0" * 64)],
-        [("forward", "layers.*", "../one.py")],
-        [("forward", "layers.*", "one.py"), ("forward", "layers.0", "two.py")],
-        [("python", "hr_lib:function", "function.py")] * 2,
-        [("python", "vllm.no_such_module:f", "function.py")],
+        [("forward", "layers.*", BAD)],
+        [("forward", "nothing.*", ONE)],
+        [("forward", "layers.*", "x = 1")],
+        [("forward", "layers.*", ONE), ("forward", "layers.0", TWO)],
+        [("python", "hr_lib:function", FUNCTION)] * 2,
+        [("python", "vllm.no_such_module:f", FUNCTION)],
     ],
-    ids=["candidate", "no_match", "sha256", "outside", "overlap", "twice", "import"],
+    ids=["candidate", "no_match", "no_factory", "overlap", "twice", "import"],
 )
 def test_refused_before_the_pause(client, worker, modules, code):
     with pytest.raises(reconfigure.ReconfigureError) as e:
@@ -211,18 +212,19 @@ def test_refused_before_the_pause(client, worker, modules, code):
 
 
 def test_rollback_to_the_previous_change(client, worker, modules):
-    client.put(("forward", "layers.*", "one.py"))
+    client.put(("forward", "layers.*", ONE))
     client.calls.clear()
     # `verify` fails: the new forward raises, or nothing calls the function.
     for code in (
-        ("forward", "layers.*", "crash.py"),
-        ("python", "hr_lib:function", "function.py"),
+        ("forward", "layers.*", CRASH),
+        ("python", "hr_lib:function", FUNCTION),
     ):
         with pytest.raises(reconfigure.ReconfigureError) as e:
             client.put(code)
         assert e.value.serving
         assert client.calls == [*STEPS[:-1], "rollback", "recapture", "resume"]
         assert worker.model() == 2
+        assert hot_reload._state(worker).revision == 1
         client.calls.clear()
 
 
@@ -232,7 +234,7 @@ def test_stays_paused_when_the_rollback_fails(client, worker):
 
     worker.recapture_cuda_graphs = fail
     with pytest.raises(reconfigure.ReconfigureError, match="restart it") as e:
-        client.put(("forward", "layers.*", "one.py"))
+        client.put(("forward", "layers.*", ONE))
     assert not e.value.serving
     assert "resume" not in client.calls
 
@@ -241,12 +243,6 @@ def test_waits_for_requests_with_a_kv_connector(client):
     client.vllm_config.kv_transfer_config = object()
     client.put()
     assert "pause:wait" in client.calls
-
-
-def test_sha256_of_the_file_is_accepted(client, worker, tmp_path):
-    sha256 = hashlib.sha256((tmp_path / "one.py").read_bytes()).hexdigest()
-    client.put(("forward", "layers.0", "one.py", sha256))
-    assert worker.model() == 1
 
 
 KERNEL = """
@@ -265,21 +261,17 @@ def kernel(ptr):
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton needs a GPU")
 def test_triton_kernels_that_inline_the_target_recompile(client, worker, tmp_path):
     (tmp_path / "hr_kernels.py").write_text(KERNEL.format(1))
-    (tmp_path / "helper.py").write_text(KERNEL.format(2))
     sys.path.insert(0, str(tmp_path))
     try:
         lib = importlib.import_module("hr_kernels")
         stock, stock_key = lib.helper, lib.kernel.cache_key
         lib.kernel.device_caches[0] = "compiled"
         with pytest.raises(reconfigure.ReconfigureError, match="did not run"):
-            client.put(("triton", "hr_kernels:helper", "helper.py"))
+            client.put(("triton", "hr_kernels:helper", KERNEL.format(2)))
         assert lib.helper is stock
         assert lib.kernel.cache_key == stock_key
 
-        [change] = reconfigure._read(
-            [reconfigure.CodeTarget("triton", "hr_kernels:helper", "helper.py")],
-            tmp_path,
-        )
+        change = hot_reload.CodeChange("triton", "hr_kernels:helper", KERNEL.format(2))
         lib.kernel.device_caches[0] = "compiled"
         patch = hot_reload.Patch(worker, change, True, [])
         patch.install()

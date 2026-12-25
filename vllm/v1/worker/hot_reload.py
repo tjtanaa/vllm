@@ -8,6 +8,7 @@ cannot run one of them without the pause and the rollback around it.
 """
 
 import gc
+import hashlib
 import importlib
 import importlib.util
 import sys
@@ -39,7 +40,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-class CodeChange(msgspec.Struct, frozen=True):
+class CodeChange(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     """One replacement of code in the workers."""
 
     kind: Literal["forward", "python", "triton"]
@@ -47,10 +48,14 @@ class CodeChange(msgspec.Struct, frozen=True):
     """`forward`: a glob over the module names of the model ("" is the model
     itself, a "draft:" prefix selects the draft model). `python` and `triton`:
     "package.module:attribute"."""
-    path: str
-    sha256: str
     source: str
-    """What the frontend read from `path`, so that every rank runs the same."""
+    """A Python module. `forward`: it defines `make_forward(original, module)`.
+    `python`: it defines `make_function(original)`. `triton`: it defines a kernel
+    with the name of the target."""
+
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(self.source.encode()).hexdigest()
 
 
 class Hits:
@@ -129,8 +134,7 @@ class Patch:
         self.change = change
         self.hits = Hits(worker.device if count_on_device else None)
         self._counted_kernels: set[Any] = set()
-        # Triton and Dynamo read source back from the file, which the user may be
-        # editing again by then.
+        # Triton and Dynamo read source back from a file.
         self._copy = tempfile.TemporaryDirectory(prefix="vllm-hot-reload-")
         candidate = _load(change, Path(self._copy.name))
         if change.kind == "forward":
@@ -152,7 +156,7 @@ class Patch:
         if change.kind == "triton":
             slot.new = _get(candidate, name, change)
             if not _is_triton_kernel(slot.new):
-                raise TypeError(f"{name} in {change.path} is no Triton kernel")
+                raise TypeError(f"{name} in the source is no Triton kernel")
             return
         make_function = _get(candidate, "make_function", change)
         original = slot.original
@@ -201,6 +205,9 @@ class _State:
         self.prepared: list[Patch] = []
         self.installed: list[Patch] = []
         self.previous: list[Patch] = []
+        # Counts the changes that were applied. A rollback restores it.
+        self.revision = 0
+        self.previous_revision = 0
 
 
 def _state(worker: "Worker") -> _State:
@@ -224,7 +231,7 @@ def _load(change: CodeChange, directory: Path) -> ModuleType:
 
 def _get(candidate: ModuleType, name: str, change: CodeChange) -> Any:
     if not hasattr(candidate, name):
-        raise AttributeError(f"{change.path} must define `{name}`")
+        raise AttributeError(f"The source for {change.target!r} must define `{name}`")
     return getattr(candidate, name)
 
 
@@ -283,7 +290,7 @@ def _refresh_triton_kernels() -> set[Any]:
     return changed
 
 
-def _replace(worker: "Worker", patches: list[Patch]) -> None:
+def _replace(worker: "Worker", patches: list[Patch], revision: int) -> None:
     """Drop the graphs, which still point at the old kernels, then exchange the
     installed patches for `patches`."""
     worker.release_cuda_graphs()
@@ -295,6 +302,7 @@ def _replace(worker: "Worker", patches: list[Patch]) -> None:
     for patch in patches:
         state.installed.append(patch)
         patch.install()
+    state.revision = revision
 
 
 def prepare(
@@ -304,7 +312,7 @@ def prepare(
     no graph work and no collectives here."""
     _check_supported(worker)
     state = _state(worker)
-    state.previous = state.installed
+    state.previous, state.previous_revision = state.installed, state.revision
     state.prepared = []
     prepared = [
         Patch(worker, change, count_on_device, state.installed) for change in changes
@@ -321,12 +329,14 @@ def prepare(
 
 
 def swap(worker: "Worker") -> dict[str, Any]:
-    _replace(worker, _state(worker).prepared)
+    state = _state(worker)
+    _replace(worker, state.prepared, state.previous_revision + 1)
     return {}
 
 
 def rollback(worker: "Worker") -> dict[str, Any]:
-    _replace(worker, _state(worker).previous)
+    state = _state(worker)
+    _replace(worker, state.previous, state.previous_revision)
     return {}
 
 
@@ -379,4 +389,8 @@ def run_step(worker: "Worker", name: str, args: tuple) -> dict[str, Any]:
     except Exception as e:
         logger.exception("Reconfiguration step %s failed", name)
         ack = {"error": f"{type(e).__name__}: {e}"}
-    return ack | {"rank": worker.rank, "seconds": time.perf_counter() - start}
+    return ack | {
+        "rank": worker.rank,
+        "revision": _state(worker).revision,
+        "seconds": time.perf_counter() - start,
+    }

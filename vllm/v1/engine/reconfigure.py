@@ -7,9 +7,7 @@ engine core through the steps of `vllm.v1.worker.hot_reload`, and starts a step
 only when all of them have finished the one before.
 """
 
-import hashlib
 import time
-from pathlib import Path
 from typing import Any, Literal
 
 import msgspec
@@ -23,20 +21,22 @@ logger = init_logger(__name__)
 
 _LIVE_CHANGE = "vllm.reconfigure"
 
+# Any function may run inside a graph, so every change re-records them all.
+_LEVEL = "L2"
+_INVALIDATES = ["graphs", "all_reduce_registrations", "prefix_cache"]
+
 Acks = list[dict[str, Any]]
 
 
-class CodeTarget(msgspec.Struct, forbid_unknown_fields=True):
-    kind: Literal["forward", "python", "triton"]
-    target: str
-    path: str
-    """Relative to `--hot-reload-dir`."""
-    sha256: str | None = None
+class EngineSpec(msgspec.Struct, forbid_unknown_fields=True):
+    code: list[CodeChange]
+    """All the replacements to have in place afterwards: `[]` is stock vLLM."""
 
 
 class ReconfigureRequest(msgspec.Struct, forbid_unknown_fields=True):
-    code: list[CodeTarget]
-    """All the replacements to have in place afterwards: `[]` is stock vLLM."""
+    spec: EngineSpec
+    max_level: Literal["L0", "L1", "L2", "L3", "L4", "L5", "L6"] = "L2"
+    """Refuse a change that costs more than this."""
     dry_run: bool = False
     """Only build the replacements, next to the running code."""
     coverage: Literal["device", "host"] = "device"
@@ -78,23 +78,6 @@ async def _step(client: EngineClient, name: str, *args: Any) -> Acks:
     return acks
 
 
-def _read(code: list[CodeTarget], root: Path) -> list[CodeChange]:
-    root = root.resolve()
-    changes = []
-    for item in code:
-        path = (root / item.path).resolve()
-        if not path.is_relative_to(root):
-            raise ValueError(f"{item.path} is outside --hot-reload-dir")
-        source = path.read_bytes()
-        sha256 = hashlib.sha256(source).hexdigest()
-        if item.sha256 not in (None, sha256):
-            raise ValueError(f"{item.path} has sha256 {sha256}, not {item.sha256}")
-        changes.append(
-            CodeChange(item.kind, item.target, str(path), sha256, source.decode())
-        )
-    return changes
-
-
 def _check_matched(acks: Acks) -> None:
     for reports in zip(*(ack["code"] for ack in acks), strict=True):
         if not any(report["matched"] for report in reports):
@@ -132,8 +115,6 @@ async def reconfigure(
 ) -> dict[str, Any]:
     """Bring the engine to the code in `request`, or leave it as it was and raise
     `ReconfigureError`. The caller must not run two of these at a time."""
-    config = client.vllm_config
-    assert config.model_config.hot_reload_dir is not None
     seconds: dict[str, float] = {}
 
     async def timed(name: str, *args: Any) -> Acks:
@@ -144,10 +125,11 @@ async def reconfigure(
             seconds[name] = time.perf_counter() - start
 
     try:
-        changes = _read(request.code, Path(config.model_config.hot_reload_dir))
+        if request.max_level < _LEVEL:
+            raise ValueError(f"The change needs level {_LEVEL}")
         acks = await timed(
             "prepare",
-            [msgspec.to_builtins(change) for change in changes],
+            msgspec.to_builtins(request.spec.code),
             request.coverage == "device",
         )
         _check_matched(acks)
@@ -155,13 +137,24 @@ async def reconfigure(
             raise RuntimeError("The engine is paused or asleep")
     except Exception as e:
         raise ReconfigureError(str(e), serving=True) from e
+
+    def result(status: str) -> dict[str, Any]:
+        return {
+            "status": status,
+            "revision": acks[0]["revision"],
+            "level": _LEVEL,
+            "invalidates": _INVALIDATES,
+            "timings": seconds,
+            "workers": acks,
+        }
+
     if request.dry_run:
-        return {"status": "prepared", "seconds": seconds, "workers": acks}
+        return result("prepared")
 
     # Warm-up reuses the KV blocks and the request slots, so running requests
     # are preempted and computed again. A KV connector may be moving their
     # blocks, so with one they finish first.
-    mode = "keep" if config.kv_transfer_config is None else "wait"
+    mode = "keep" if client.vllm_config.kv_transfer_config is None else "wait"
     paused_at = time.perf_counter()
     serving = True
     try:
@@ -184,7 +177,7 @@ async def reconfigure(
         if serving:
             await client.resume_generation()
             seconds["downtime"] = time.perf_counter() - paused_at
-    return {"status": "applied", "seconds": seconds, "workers": acks}
+    return result("applied")
 
 
 async def report(client: EngineClient) -> Acks:

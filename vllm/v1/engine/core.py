@@ -170,7 +170,7 @@ class EngineCore:
         load_general_plugins()
 
         self.vllm_config = vllm_config
-        if vllm_config.model_config.hot_reload_dir is not None:
+        if vllm_config.model_config.enable_reconfigure:
             from vllm.v1.engine import reconfigure
 
             reconfigure.register()

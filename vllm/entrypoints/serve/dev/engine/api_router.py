@@ -23,7 +23,9 @@ def engine_client(request: Request) -> EngineClient:
 async def get_engine(raw_request: Request) -> JSONResponse:
     async with _lock:
         workers = await reconfigure.report(engine_client(raw_request))
-    return JSONResponse(content={"workers": workers})
+    return JSONResponse(
+        content={"revision": workers[0]["revision"], "workers": workers}
+    )
 
 
 @router.put("/v1/admin/engine")
