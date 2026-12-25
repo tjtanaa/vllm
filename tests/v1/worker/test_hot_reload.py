@@ -4,6 +4,7 @@
 
 import asyncio
 import hashlib
+import importlib
 import sys
 from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
@@ -13,6 +14,7 @@ import torch
 import torch.nn as nn
 
 from vllm.plugins.live_changes import LiveChangeResult
+from vllm.triton_utils.importing import HAS_TRITON
 from vllm.v1.engine import reconfigure
 from vllm.v1.worker import hot_reload
 
@@ -52,7 +54,7 @@ def worker(monkeypatch):
     x = torch.zeros(())
     runner = SimpleNamespace(
         get_model=lambda: model,
-        speculator=None,
+        get_draft_model=lambda: None,
         max_num_tokens=128,
         decode_query_len=1,
         _dummy_run=lambda *args, **kwargs: model(x),
@@ -61,12 +63,13 @@ def worker(monkeypatch):
         rank=0,
         device=torch.device("cpu"),
         model_runner=runner,
+        cache_config=SimpleNamespace(enable_extensible_kv_cache=False),
+        vllm_config=SimpleNamespace(lora_config=None),
         release_cuda_graphs=lambda: None,
         recapture_cuda_graphs=lambda: None,
     )
     monkeypatch.setattr(hot_reload, "preserve_serving_state", nullcontext)
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
-    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda: 0)
     worker.model = lambda: model(x).item()
     return worker
 
@@ -159,6 +162,27 @@ def test_python_function_is_replaced_in_every_importer(client, worker, modules):
     assert user.function is stock
 
 
+def test_stock_is_restored_after_a_change_of_alias(client, worker, modules):
+    lib, user = modules
+    stock = lib.function
+    model = worker.model_runner.get_model()
+    model.layers[0].forward = lambda x: user.function(x)
+    client.put(("python", "hr_lib:function", "function.py"))
+    client.put(("python", "hr_user:function", "function.py"))
+    assert lib.function(1) == user.function(1) == 20
+    client.put()
+    assert lib.function is stock
+    assert user.function is stock
+
+
+def test_unsupported_engine_is_refused_before_the_pause(client, worker):
+    worker.cache_config.enable_extensible_kv_cache = True
+    with pytest.raises(reconfigure.ReconfigureError, match="extensible") as e:
+        client.put()
+    assert e.value.serving
+    assert client.calls == ["prepare"]
+
+
 def test_dry_run_does_not_pause(client, worker):
     client.put(("forward", "layers.*", "one.py"), dry_run=True)
     assert client.calls == ["prepare"]
@@ -173,11 +197,12 @@ def test_dry_run_does_not_pause(client, worker):
         [("forward", "layers.*", "one.py", "0" * 64)],
         [("forward", "layers.*", "../one.py")],
         [("forward", "layers.*", "one.py"), ("forward", "layers.0", "two.py")],
+        [("python", "hr_lib:function", "function.py")] * 2,
         [("python", "vllm.no_such_module:f", "function.py")],
     ],
-    ids=["candidate", "no_match", "sha256", "outside", "overlap", "import"],
+    ids=["candidate", "no_match", "sha256", "outside", "overlap", "twice", "import"],
 )
-def test_refused_before_the_pause(client, worker, code):
+def test_refused_before_the_pause(client, worker, modules, code):
     with pytest.raises(reconfigure.ReconfigureError) as e:
         client.put(*code)
     assert e.value.serving
@@ -222,3 +247,48 @@ def test_sha256_of_the_file_is_accepted(client, worker, tmp_path):
     sha256 = hashlib.sha256((tmp_path / "one.py").read_bytes()).hexdigest()
     client.put(("forward", "layers.0", "one.py", sha256))
     assert worker.model() == 1
+
+
+KERNEL = """
+from vllm.triton_utils import tl, triton
+
+@triton.jit
+def helper(x):
+    return x + {}
+
+@triton.jit
+def kernel(ptr):
+    tl.store(ptr, helper(tl.load(ptr)))
+"""
+
+
+@pytest.mark.skipif(not HAS_TRITON, reason="Triton needs a GPU")
+def test_triton_kernels_that_inline_the_target_recompile(client, worker, tmp_path):
+    (tmp_path / "hr_kernels.py").write_text(KERNEL.format(1))
+    (tmp_path / "helper.py").write_text(KERNEL.format(2))
+    sys.path.insert(0, str(tmp_path))
+    try:
+        lib = importlib.import_module("hr_kernels")
+        stock, stock_key = lib.helper, lib.kernel.cache_key
+        lib.kernel.device_caches[0] = "compiled"
+        with pytest.raises(reconfigure.ReconfigureError, match="did not run"):
+            client.put(("triton", "hr_kernels:helper", "helper.py"))
+        assert lib.helper is stock
+        assert lib.kernel.cache_key == stock_key
+
+        [change] = reconfigure._read(
+            [reconfigure.CodeTarget("triton", "hr_kernels:helper", "helper.py")],
+            tmp_path,
+        )
+        lib.kernel.device_caches[0] = "compiled"
+        patch = hot_reload.Patch(worker, change, True, [])
+        patch.install()
+        assert lib.kernel.cache_key != stock_key
+        assert not lib.kernel.device_caches
+        assert "run" in vars(lib.kernel)
+        patch.uninstall()
+        assert lib.kernel.cache_key == stock_key
+        assert "run" not in vars(lib.kernel)
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("hr_kernels", None)

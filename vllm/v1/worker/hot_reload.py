@@ -24,13 +24,13 @@ import msgspec
 import torch
 import torch.nn as nn
 
-from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 from vllm.distributed.device_communicators.aiter_custom_all_reduce import (
     AiterCustomAllreduce,
 )
 from vllm.logger import init_logger
 from vllm.triton_utils.dispatcher import _is_triton_kernel, _rebind_impls
 from vllm.utils import jit_monitor
+from vllm.v1.worker.gpu.cudagraph_utils import has_compiled_submodule
 from vllm.v1.worker.gpu.warmup import preserve_serving_state
 
 if TYPE_CHECKING:
@@ -88,16 +88,11 @@ class Slot:
     def __init__(self, owner: Any, name: str, installed: list["Patch"]):
         self.owner = owner
         self.name = name
-        # The stock value, also while another patch occupies the attribute.
+        current = vars(owner).get(name)
+        # The stock value, also while an installed patch holds the attribute.
         # None if the owner inherits it from its class.
         self.old = next(
-            (
-                slot.old
-                for patch in installed
-                for slot in patch.slots
-                if slot.owner is owner and slot.name == name
-            ),
-            vars(owner).get(name),
+            (s.old for p in installed for s in p.slots if s.new is current), current
         )
         self.new: Any = None
 
@@ -134,7 +129,10 @@ class Patch:
         self.change = change
         self.hits = Hits(worker.device if count_on_device else None)
         self._counted_kernels: set[Any] = set()
-        candidate = _load(change)
+        # Triton and Dynamo read source back from the file, which the user may be
+        # editing again by then.
+        self._copy = tempfile.TemporaryDirectory(prefix="vllm-hot-reload-")
+        candidate = _load(change, Path(self._copy.name))
         if change.kind == "forward":
             make_forward = _get(candidate, "make_forward", change)
             self.slots = [
@@ -209,17 +207,18 @@ def _state(worker: "Worker") -> _State:
     return vars(worker).setdefault("_hot_reload_state", _State())
 
 
-def _load(change: CodeChange) -> ModuleType:
-    """Import the candidate from a private copy: Triton and Dynamo read source
-    back from the file, which the user may be editing again by then."""
+def _load(change: CodeChange, directory: Path) -> ModuleType:
     name = f"vllm_hot_reload_{change.sha256[:16]}"
-    file = Path(tempfile.mkdtemp(prefix="vllm-hot-reload-")) / f"{name}.py"
+    file = directory / f"{name}.py"
     file.write_text(change.source)
     spec = importlib.util.spec_from_file_location(name, file)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        del sys.modules[name]
     return module
 
 
@@ -233,20 +232,25 @@ def _find_modules(worker: "Worker", target: str) -> list[nn.Module]:
     model = worker.model_runner.get_model()
     if target.startswith("draft:"):
         target = target.removeprefix("draft:")
-        draft_model = getattr(worker.model_runner.speculator, "model", None)
+        draft_model = worker.model_runner.get_draft_model()
         if draft_model is None:
             raise ValueError("This engine has no draft model")
         model = draft_model
-    modules = [m for name, m in model.named_modules() if fnmatchcase(name, target)]
-    for module in modules:
-        if isinstance(module, TorchCompileWithNoGuardsWrapper) and not getattr(
-            module, "do_not_compile", False
-        ):
-            raise ValueError(
-                f"torch.compile owns the forward of {type(module).__name__}; "
-                "patch the modules inside it"
-            )
-    return modules
+    return [m for name, m in model.named_modules() if fnmatchcase(name, target)]
+
+
+def _check_supported(worker: "Worker") -> None:
+    """Refuse, while the engine still serves, what a swap could not undo."""
+    if worker.cache_config.enable_extensible_kv_cache:
+        raise ValueError("Start vLLM with --no-enable-extensible-kv-cache")
+    if worker.vllm_config.lora_config is not None:
+        raise ValueError("Warm-up drops the loaded LoRA adapters")
+    models = (worker.model_runner.get_model(), worker.model_runner.get_draft_model())
+    if any(model is not None and has_compiled_submodule(model) for model in models):
+        raise ValueError(
+            "torch.compile may keep the old code. Start vLLM with "
+            "--compilation-config.mode=0"
+        )
 
 
 def _refresh_triton_kernels() -> set[Any]:
@@ -298,22 +302,26 @@ def prepare(
 ) -> dict[str, Any]:
     """Build the replacements next to the running code. The engine still serves:
     no graph work and no collectives here."""
+    _check_supported(worker)
     state = _state(worker)
+    state.previous = state.installed
     state.prepared = []
     prepared = [
         Patch(worker, change, count_on_device, state.installed) for change in changes
     ]
-    slots = {(id(slot.owner), slot.name) for p in prepared for slot in p.slots}
-    if len(slots) != sum(len(patch.slots) for patch in prepared):
+    replaced = [
+        (id(slot.owner), slot.name) if slot.old is None else id(slot.old)
+        for patch in prepared
+        for slot in patch.slots
+    ]
+    if len(set(replaced)) != len(replaced):
         raise ValueError("Two changes replace the same function")
     state.prepared = prepared
     return {"code": [patch.report() for patch in prepared]}
 
 
 def swap(worker: "Worker") -> dict[str, Any]:
-    state = _state(worker)
-    state.previous = state.installed
-    _replace(worker, state.prepared)
+    _replace(worker, _state(worker).prepared)
     return {}
 
 
@@ -325,7 +333,7 @@ def rollback(worker: "Worker") -> dict[str, Any]:
 def recapture(worker: "Worker") -> dict[str, Any]:
     with jit_monitor.suspend():
         worker.recapture_cuda_graphs()
-    return {"allocated_bytes": torch.accelerator.memory_allocated()}
+    return {}
 
 
 def verify(worker: "Worker") -> dict[str, Any]:
@@ -351,7 +359,10 @@ def verify(worker: "Worker") -> dict[str, Any]:
 
 
 def report(worker: "Worker") -> dict[str, Any]:
-    return {"code": [patch.report() for patch in _state(worker).installed]}
+    return {
+        "code": [patch.report() for patch in _state(worker).installed],
+        "free_bytes": torch.accelerator.get_memory_info(worker.device)[0],
+    }
 
 
 STEPS = {
