@@ -440,7 +440,7 @@ def test_speculator_capture_preserves_decode_query_bounds(
         num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
     )
 
-    def capture(self, create_forward_fn, progress_bar_desc):
+    def capture(self, create_forward_fn, progress_bar_desc, *, capture_descs):
         for mode in (CUDAGraphMode.NONE, desc.cg_mode):
             create_forward_fn(desc)(mode)
 
@@ -1414,8 +1414,8 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
     forward = MagicMock()
     replayed_widths: list[int] = []
 
-    def capture(manager, create_forward_fn, progress_bar_desc):
-        for desc in manager._capture_descs[CUDAGraphMode.FULL]:
+    def capture(manager, create_forward_fn, progress_bar_desc, *, capture_descs):
+        for desc in (capture_descs or manager._capture_descs)[CUDAGraphMode.FULL]:
             create_forward_fn(desc)(CUDAGraphMode.FULL)
             k = forward.call_args.kwargs["num_speculative_steps"]
             graph = MagicMock()
@@ -1435,15 +1435,25 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
         decode_query_lens={1: 8},
     )
-    manager.capture(
-        forward,
-        MagicMock(),
-        MagicMock(),
-        MagicMock(),
-        [],
-        MagicMock(),
-        specialize_spec_tokens=specialize,
-    )
+
+    def capture_graphs():
+        manager.capture(
+            forward,
+            MagicMock(),
+            MagicMock(),
+            MagicMock(),
+            [],
+            MagicMock(),
+            specialize_spec_tokens=specialize,
+        )
+
+    # A re-capture must bring the same graphs back.
+    capture_graphs()
+    graphs = set(manager.graphs)
+    manager.release_graphs()
+    forward.reset_mock()
+    capture_graphs()
+    assert set(manager.graphs) == graphs
     # Batch 2 pads to 4, so that graph needs both K=4 and K=2. Batches
     # padding to 8 only use K=0 or K=1 and never enter multi-step decode.
     captured = [

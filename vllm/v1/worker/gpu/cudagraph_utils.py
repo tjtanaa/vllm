@@ -487,6 +487,9 @@ class CudaGraphManager:
         create_forward_fn: CreateForwardFn,
         progress_bar_desc: str = "Capturing CUDA graphs",
         stream: torch.cuda.Stream | None = None,
+        *,
+        capture_descs: Mapping[CUDAGraphMode, list[BatchExecutionDescriptor]]
+        | None = None,
     ) -> None:
         """Capture CUDA graphs.
 
@@ -497,8 +500,11 @@ class CudaGraphManager:
                 attention metadata for capture.
             progress_bar_desc: Description shown on the capture progress bar.
             stream: Capture on this stream instead of a new one.
+            capture_descs: Descriptors specialized for this capture only.
 
         """
+        if capture_descs is None:
+            capture_descs = self._capture_descs
         with graph_capture(self.device, stream) as context, ExitStack() as stack:
             self.capture_stream = context.stream
             if self.ubatch_runner is not None:
@@ -508,10 +514,10 @@ class CudaGraphManager:
             # than the widest PIECEWISE graph fit in its already allocated
             # buffers in the graph pool.
             for mode in [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL]:
-                if mode not in self._capture_descs:
+                if mode not in capture_descs:
                     continue
 
-                descs = self._capture_descs[mode]
+                descs = capture_descs[mode]
                 if (
                     mode == CUDAGraphMode.FULL
                     and self._max_full_descs_to_capture is not None
