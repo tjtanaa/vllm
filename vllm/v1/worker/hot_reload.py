@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Worker steps of a live reconfiguration (`vllm.v1.engine.reconfigure`).
+"""Steps of a live reconfiguration (`vllm.v1.engine.reconfigure`) in the workers
+and, for the scheduler and other host code there, in the engine core.
 
 They are functions that the engine core sends to the workers, not `Worker`
 methods, so the `/collective_rpc` route, which looks a worker method up by name,
@@ -20,7 +21,7 @@ from fnmatch import fnmatchcase
 from functools import wraps
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
 import numpy as np
@@ -38,23 +39,25 @@ from vllm.v1.worker.gpu.warmup import preserve_serving_state
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
+    from vllm.v1.engine.core import EngineCore
     from vllm.v1.worker.gpu_worker import Worker
 
 logger = init_logger(__name__)
 
 
 class CodeChange(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    """One replacement of code in the workers."""
+    """One replacement of code in the workers or in the engine core."""
 
-    kind: Literal["forward", "python", "triton"]
+    kind: Literal["forward", "python", "triton", "engine"]
     target: str
     """`forward`: a glob over the module names of the model ("" is the model
-    itself, a "draft:" prefix selects the draft model). `python` and `triton`:
+    itself, a "draft:" prefix selects the draft model). The others:
     "package.module:attribute"."""
     source: str
     """A Python module. `forward`: it defines `make_forward(original, module)`.
-    `python`: it defines `make_function(original)`. `triton`: it defines a kernel
-    with the name of the target."""
+    `python` and `engine`: it defines `make_function(original)`. `engine` replaces
+    the function in the engine core process, for example in the scheduler.
+    `triton`: it defines a kernel with the name of the target."""
 
     @property
     def sha256(self) -> str:
@@ -134,13 +137,13 @@ class Patch:
 
     def __init__(
         self,
-        worker: "Worker",
+        owner: "Worker | EngineCore",
         change: CodeChange,
-        count_on_device: bool,
+        device: torch.device | None,
         installed: list["Patch"],
     ):
         self.change = change
-        self.hits = Hits(worker.device if count_on_device else None)
+        self.hits = Hits(device)
         self._counted_kernels: set[Any] = set()
         # Triton and Dynamo read source back from a file.
         self._copy = tempfile.TemporaryDirectory(prefix="vllm-hot-reload-")
@@ -149,17 +152,17 @@ class Patch:
             make_forward = _get(candidate, "make_forward", change)
             self.slots = [
                 Slot(module, "forward", installed)
-                for module in _find_modules(worker, change.target)
+                for module in _find_modules(cast("Worker", owner), change.target)
             ]
             for slot in self.slots:
                 slot.new = self.hits.count(make_forward(slot.original, slot.owner))
             return
         module_name, _, path = change.target.partition(":")
-        owner: Any = importlib.import_module(module_name)
+        holder: Any = importlib.import_module(module_name)
         *parents, name = path.split(".")
         for parent in parents:
-            owner = getattr(owner, parent)
-        slot = Slot(owner, name, installed)
+            holder = getattr(holder, parent)
+        slot = Slot(holder, name, installed)
         self.slots = [slot]
         if change.kind == "triton":
             slot.new = _get(candidate, name, change)
@@ -218,8 +221,8 @@ class _State:
         self.previous_revision = 0
 
 
-def _state(worker: "Worker") -> _State:
-    return vars(worker).setdefault("_hot_reload_state", _State())
+def _state(owner: "Worker | EngineCore") -> _State:
+    return vars(owner).setdefault("_hot_reload_state", _State())
 
 
 def _load(change: CodeChange, directory: Path) -> ModuleType:
@@ -315,7 +318,13 @@ def _replace(worker: "Worker", patches: list[Patch], revision: int) -> None:
     current_workspace_manager().unlock()
     worker.release_cuda_graphs()
     AiterCustomAllreduce.release_graph_buffers()
-    state = _state(worker)
+    _exchange(worker, patches, revision)
+
+
+def _exchange(
+    owner: "Worker | EngineCore", patches: list[Patch], revision: int
+) -> None:
+    state = _state(owner)
     for patch in reversed(state.installed):
         patch.uninstall()
     state.installed = []
@@ -331,12 +340,18 @@ def prepare(
     """Build the replacements next to the running code. The engine still serves:
     no graph work and no collectives here."""
     _check_supported(worker)
-    state = _state(worker)
+    return _prepare(worker, changes, worker.device if count_on_device else None)
+
+
+def _prepare(
+    owner: "Worker | EngineCore",
+    changes: list[CodeChange],
+    device: torch.device | None,
+) -> dict[str, Any]:
+    state = _state(owner)
     state.previous, state.previous_revision = state.installed, state.revision
     state.prepared = []
-    prepared = [
-        Patch(worker, change, count_on_device, state.installed) for change in changes
-    ]
+    prepared = [Patch(owner, change, device, state.installed) for change in changes]
     replaced = [
         (id(slot.owner), slot.name) if slot.old is None else id(slot.old)
         for patch in prepared
@@ -346,7 +361,10 @@ def prepare(
         raise ValueError("Two changes replace the same function")
     _link(prepared, state.installed)
     state.prepared = prepared
-    return {"code": [patch.report() for patch in prepared]}
+    unchanged = [p.change for p in state.installed] == changes and all(
+        (p.hits.device is None) == (device is None) for p in state.installed
+    )
+    return {"code": [patch.report() for patch in prepared], "unchanged": unchanged}
 
 
 def _link(prepared: list[Patch], installed: list[Patch]) -> None:
@@ -373,6 +391,26 @@ def rollback(worker: "Worker") -> dict[str, Any]:
     state = _state(worker)
     _replace(worker, state.previous, state.previous_revision)
     return {}
+
+
+def prepare_engine(core: "EngineCore", changes: list[CodeChange]) -> dict[str, Any]:
+    return _prepare(core, changes, None)
+
+
+def swap_engine(core: "EngineCore") -> dict[str, Any]:
+    state = _state(core)
+    _exchange(core, state.prepared, state.previous_revision + 1)
+    return {}
+
+
+def rollback_engine(core: "EngineCore") -> dict[str, Any]:
+    state = _state(core)
+    _exchange(core, state.previous, state.previous_revision)
+    return {}
+
+
+def report_engine(core: "EngineCore") -> dict[str, Any]:
+    return {"code": [patch.report() for patch in _state(core).installed]}
 
 
 def recapture(worker: "Worker") -> dict[str, Any]:
@@ -422,22 +460,26 @@ def report(worker: "Worker") -> dict[str, Any]:
     }
 
 
-STEPS = {
-    step.__name__: step for step in (prepare, swap, rollback, recapture, verify, report)
+STEPS: dict[str, Callable[..., dict[str, Any]]] = {
+    step.__name__: step
+    for step in (
+        *(prepare, swap, rollback, recapture, verify, report),
+        *(prepare_engine, swap_engine, rollback_engine, report_engine),
+    )
 }
 
 
-def run_step(worker: "Worker", name: str, args: tuple) -> dict[str, Any]:
+def run_step(owner: "Worker | EngineCore", name: str, args: tuple) -> dict[str, Any]:
     """Run a step and report a failure instead of raising it: `collective_rpc`
     raises the first error only, and the caller needs the state of every rank."""
     start = time.perf_counter()
     try:
-        ack = {"error": None} | STEPS[name](worker, *args)
+        ack = {"error": None} | STEPS[name](owner, *args)
     except Exception as e:
         logger.exception("Reconfiguration step %s failed", name)
         ack = {"error": f"{type(e).__name__}: {e}"}
     return ack | {
-        "rank": worker.rank,
-        "revision": _state(worker).revision,
+        "rank": getattr(owner, "rank", None),
+        "revision": _state(owner).revision,
         "seconds": time.perf_counter() - start,
     }

@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Replace code in the workers of a running engine, without a restart.
+"""Replace code in the workers and engine cores of a running engine, without a
+restart.
 
-`reconfigure` runs next to the API server. It drives every worker of every
-engine core through the steps of `vllm.v1.worker.hot_reload`, and starts a step
-only when all of them have finished the one before.
+`reconfigure` runs next to the API server. It drives every engine core and its
+workers through the steps of `vllm.v1.worker.hot_reload`, and starts a step only
+when all of them have finished the one before.
 """
 
 import time
@@ -24,9 +25,12 @@ _LIVE_CHANGE = "vllm.reconfigure"
 # Seconds. A rank that raises inside a collective leaves the others waiting in it.
 _STEP_TIMEOUT = 600
 
-# Any function may run inside a graph, so every change re-records them all.
-_LEVEL = "L2"
-_INVALIDATES = ["graphs", "all_reduce_registrations", "prefix_cache"]
+# Any function of a worker may run inside a graph, so such a change re-records
+# them all. The engine core runs nothing on the GPU.
+_INVALIDATES = {
+    "L0": [],
+    "L2": ["graphs", "all_reduce_registrations", "prefix_cache"],
+}
 
 Acks = list[dict[str, Any]]
 
@@ -55,9 +59,11 @@ class ReconfigureError(Exception):
 
 
 def _run_step(engine_core: Any, name: str, args: tuple) -> Acks:
-    if name == "prepare":
-        changes, count_on_device = args
-        args = (msgspec.convert(changes, list[CodeChange]), count_on_device)
+    if name.startswith("prepare"):
+        changes, *rest = args
+        args = (msgspec.convert(changes, list[CodeChange]), *rest)
+    if name.endswith("_engine"):
+        return [run_step(engine_core, name, args)]
     try:
         return engine_core.collective_rpc(run_step, _STEP_TIMEOUT, (name, args))
     except Exception as e:
@@ -75,7 +81,12 @@ async def _step(client: AsyncLLM, name: str, *args: Any) -> Acks:
     results = await client.call_live_change(_LIVE_CHANGE, name, args)
     acks = [ack for r in results if r.status == "applied" for ack in r.value]
     errors = [f"engine {r.rank}: {r.error}" for r in results if r.status != "applied"]
-    errors += [f"worker {a['rank']}: {a['error']}" for a in acks if a["error"]]
+    errors += [
+        ("engine core" if a["rank"] is None else f"worker {a['rank']}")
+        + f": {a['error']}"
+        for a in acks
+        if a["error"]
+    ]
     if errors:
         raise RuntimeError(f"{name} failed on " + "; ".join(errors))
     return acks
@@ -105,11 +116,16 @@ def _check_ran(acks: Acks) -> None:
             raise RuntimeError(f"The engine did not run {reports[0]['target']!r}")
 
 
-async def _rollback(client: AsyncLLM, cause: Exception) -> None:
+async def _rollback(
+    client: AsyncLLM, cause: Exception, core: bool, workers: bool
+) -> None:
     logger.error("Reconfiguration failed, rolling back: %s", cause)
     try:
-        await _step(client, "rollback")
-        await _step(client, "recapture")
+        if core:
+            await _step(client, "rollback_engine")
+        if workers:
+            await _step(client, "rollback")
+            await _step(client, "recapture")
     except Exception as e:
         raise ReconfigureError(
             f"{cause}. The rollback failed too ({e}), so the engine stays paused: "
@@ -130,15 +146,22 @@ async def reconfigure(client: AsyncLLM, request: ReconfigureRequest) -> dict[str
         finally:
             seconds[name] = seconds.get(name, 0) + time.perf_counter() - start
 
+    code = msgspec.to_builtins(request.spec.code)
     try:
-        if request.max_level < _LEVEL:
-            raise ValueError(f"The change needs level {_LEVEL}")
+        cores = await timed(
+            "prepare_engine", [c for c in code if c["kind"] == "engine"]
+        )
         acks = await timed(
             "prepare",
-            msgspec.to_builtins(request.spec.code),
+            [c for c in code if c["kind"] != "engine"],
             request.coverage == "device",
         )
         _check_matched(acks)
+        core = not all(ack["unchanged"] for ack in cores)
+        workers = not all(ack["unchanged"] for ack in acks)
+        level = "L2" if workers else "L0"
+        if request.max_level < level:
+            raise ValueError(f"The change needs level {level}")
         if await client.is_paused():
             raise RuntimeError("The engine is paused or asleep")
     except Exception as e:
@@ -147,37 +170,45 @@ async def reconfigure(client: AsyncLLM, request: ReconfigureRequest) -> dict[str
     def result(status: str) -> dict[str, Any]:
         return {
             "status": status,
-            "revision": acks[0]["revision"],
-            "level": _LEVEL,
-            "invalidates": _INVALIDATES,
+            "revision": acks[0]["revision"] + cores[0]["revision"],
+            "level": level,
+            "invalidates": _INVALIDATES[level],
             "timings": seconds,
             "workers": acks,
+            "engine_cores": cores,
         }
 
     if request.dry_run:
         return result("prepared")
+    if not core and not workers:
+        return result("unchanged")
 
     # Warm-up reuses the KV blocks and the request slots, so running requests
     # are preempted and computed again. A KV connector may be moving their
     # blocks, so with one they finish first.
-    mode = "keep" if client.vllm_config.kv_transfer_config is None else "wait"
+    # New scheduler code finds the requests and their blocks as they are.
+    keep = not workers or client.vllm_config.kv_transfer_config is None
     paused_at = time.perf_counter()
     serving = True
     try:
         # `pause_generation` would reject new requests in `wait` mode. This queues
         # them, so the multimodal processor cache they may read has to stay too.
         await client.engine_core.call_utility_async(
-            "pause_scheduler", mode, True, True, False
+            "pause_scheduler", "keep" if keep else "wait", workers, workers, False
         )
         seconds["pause"] = time.perf_counter() - paused_at
         try:
-            await timed("swap")
-            await timed("verify")
-            await timed("recapture")
-            acks = await timed("verify")
-            _check_ran(acks)
+            if core:
+                await timed("swap_engine")
+                cores = await timed("report_engine")
+            if workers:
+                await timed("swap")
+                await timed("verify")
+                await timed("recapture")
+                acks = await timed("verify")
+                _check_ran(acks)
         except Exception as e:
-            await _rollback(client, e)
+            await _rollback(client, e, core, workers)
             raise
     except ReconfigureError:
         serving = False
@@ -194,6 +225,11 @@ async def reconfigure(client: AsyncLLM, request: ReconfigureRequest) -> dict[str
     return result("applied")
 
 
-async def report(client: AsyncLLM) -> Acks:
-    """What each worker runs now, and how often it ran it."""
-    return await _step(client, "report")
+async def report(client: AsyncLLM) -> dict[str, Any]:
+    """What each process runs now, and how often it ran it."""
+    acks, cores = await _step(client, "report"), await _step(client, "report_engine")
+    return {
+        "revision": acks[0]["revision"] + cores[0]["revision"],
+        "workers": acks,
+        "engine_cores": cores,
+    }

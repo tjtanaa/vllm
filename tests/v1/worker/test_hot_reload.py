@@ -98,20 +98,21 @@ class Client:
         self.calls = []
         self.vllm_config = SimpleNamespace(kv_transfer_config=None)
         self.engine_core = SimpleNamespace(call_utility_async=self.call_utility)
+        self.core = SimpleNamespace(
+            collective_rpc=lambda fn, timeout, args: [fn(self.worker, *args)]
+        )
 
     async def call_live_change(self, name, step, args):
         self.calls.append(step)
-        engine_core = SimpleNamespace(
-            collective_rpc=lambda fn, timeout, args: [fn(self.worker, *args)]
-        )
-        value = reconfigure._run_step(engine_core, step, args)
+        value = reconfigure._run_step(self.core, step, args)
         return [LiveChangeResult("applied", value, rank=0)]
 
     async def is_paused(self):
         return False
 
     async def call_utility(self, method, mode, *args):
-        assert (method, args) == ("pause_scheduler", (True, True, False))
+        assert method == "pause_scheduler"
+        self.clears = args
         self.calls.append(f"pause:{mode}")
 
     async def resume_generation(self):
@@ -131,8 +132,10 @@ def client(worker):
     return Client(worker)
 
 
-SWAP = ["prepare", "pause:keep", "swap", "verify"]
+PREPARE = ["prepare_engine", "prepare"]
+SWAP = [*PREPARE, "pause:keep", "swap", "verify"]
 STEPS = [*SWAP, "recapture", "verify", "resume"]
+ROLLBACK = ["rollback", "recapture", "resume"]
 
 
 def test_swap_replace_and_restore(client, worker):
@@ -208,18 +211,48 @@ def test_unsupported_engine_is_refused_before_the_pause(client, worker):
     with pytest.raises(reconfigure.ReconfigureError, match="extensible") as e:
         client.put()
     assert e.value.serving
-    assert client.calls == ["prepare"]
+    assert client.calls == PREPARE
 
 
 def test_change_above_max_level_is_refused(client):
     with pytest.raises(reconfigure.ReconfigureError, match="L2"):
-        client.put(max_level="L1")
-    assert not client.calls
+        client.put(("forward", "layers.*", ONE), max_level="L1")
+    assert client.calls == PREPARE
+
+
+def test_engine_core_code_keeps_graphs_and_caches(client, worker, modules):
+    lib, _ = modules
+    forward = ("forward", "layers.*", ONE)
+    client.put(forward)
+    client.calls.clear()
+    change = ("engine", "hr_lib:function", FUNCTION)
+    result = client.put(forward, change, max_level="L0")
+    steps = [*PREPARE, "pause:keep", "swap_engine", "report_engine", "resume"]
+    assert client.calls == steps
+    assert client.clears == (False, False, False)
+    assert (result["level"], result["revision"]) == ("L0", 2)
+    assert (lib.function(1), worker.model()) == (20, 2)
+
+    client.calls.clear()
+    assert client.put(forward, change)["status"] == "unchanged"
+    assert client.calls == PREPARE
+
+    client.put()
+    assert (lib.function(1), worker.model()) == (2, 0)
+
+
+def test_failed_worker_change_restores_the_engine_core(client, worker, modules):
+    lib, _ = modules
+    with pytest.raises(reconfigure.ReconfigureError):
+        client.put(
+            ("engine", "hr_lib:function", FUNCTION), ("forward", "layers.*", CRASH)
+        )
+    assert (lib.function(1), worker.model()) == (2, 0)
 
 
 def test_dry_run_does_not_pause(client, worker):
     client.put(("forward", "layers.*", ONE), dry_run=True)
-    assert client.calls == ["prepare"]
+    assert client.calls == PREPARE
     assert worker.model() == 0
 
 
@@ -254,7 +287,7 @@ def test_rollback_to_the_previous_change(client, worker, modules):
         with pytest.raises(reconfigure.ReconfigureError) as e:
             client.put(code)
         assert e.value.serving
-        assert client.calls == [*steps, "rollback", "recapture", "resume"]
+        assert client.calls == [*steps, *ROLLBACK]
         assert worker.model() == 2
         assert hot_reload._state(worker).revision == 1
         client.calls.clear()
@@ -273,7 +306,7 @@ def test_stays_paused_when_the_rollback_fails(client, worker):
 
 def test_waits_for_requests_with_a_kv_connector(client):
     client.vllm_config.kv_transfer_config = object()
-    client.put()
+    client.put(("forward", "layers.*", ONE))
     assert "pause:wait" in client.calls
 
 
@@ -328,7 +361,7 @@ def make_function(original):
 
 def test_samples_do_not_repeat_after_a_reload(client, worker):
     worker.recapture_cuda_graphs = lambda: (random.seed(0), torch.manual_seed(0))
-    client.put()
+    client.put(("forward", "layers.*", ONE))
     first = random.random(), torch.rand(()).item()
     client.put()
     assert (random.random(), torch.rand(()).item()) != first
@@ -367,7 +400,7 @@ def test_triton_kernels_that_inline_the_target_recompile(client, worker, tmp_pat
 
         change = hot_reload.CodeChange("triton", "hr_kernels:helper", KERNEL.format(2))
         lib.kernel.device_caches[0] = "compiled"
-        patch = hot_reload.Patch(worker, change, True, [])
+        patch = hot_reload.Patch(worker, change, worker.device, [])
         patch.install()
         assert lib.kernel.cache_key != stock_key
         assert not lib.kernel.device_caches
