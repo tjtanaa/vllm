@@ -354,7 +354,14 @@ class MoRIIOWriter:
                     pending.append((transfer_id, request_info))
 
         for transfer_id, request_info in pending:
-            self._finalize_if_complete(transfer_id, request_info)
+            try:
+                self._finalize_if_complete(transfer_id, request_info)
+            except TransferError:
+                # Runs on the engine thread: a failed transfer (e.g. its
+                # decode fenced this rank) must fail alone, as on the write
+                # thread, not take the engine down.
+                logger.exception("WRITE %s failed, marking done", transfer_id)
+                self._mark_request_done(transfer_id)
 
     def _write_worker_loop(self) -> None:
         """Main loop for the write worker thread."""

@@ -382,6 +382,24 @@ def test_no_ack_if_the_reset_could_not_cut_every_connection():
     assert sent == []
 
 
+def test_fenced_write_failing_at_seal_fails_only_its_transfer():
+    """A decode fenced this rank mid-transfer: the completion wait reached
+    from the engine thread (seal) fails. The transfer is released without a
+    write_done; the engine does not crash."""
+    h = _setup_writer()
+    sent = []
+    vars(h.wrapper).update(send_notify=lambda *a, **k: sent.append(k))
+
+    def flushed(statuses, fail_fast=True):
+        raise moriio_common.TransferError("Work Request Flushed Error")
+
+    vars(h.wrapper).update(waiting_for_transfer_complete=flushed)
+    _run(h)
+    h.writer.seal_pending_transfers()
+    assert [a.transfer_id for a in h.wrapper.done_req_ids] == ["transfer"]
+    assert all(k.get("message_type") != "write_done" for k in sent)
+
+
 def test_prefill_without_the_fence_api_does_not_ack():
     """It cannot reset its connections; both sides need MoRI v1.2.6+."""
     h = _setup_writer()
