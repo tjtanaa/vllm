@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
 import threading
 import time
 from collections import OrderedDict, defaultdict
@@ -92,6 +93,10 @@ _MAX_PENDING_HEARTBEATS = 65536
 _MAX_HANDLED_FENCES = 4096
 
 
+def _status_pending(status: Any) -> bool:
+    return not (status.Failed() or status.Succeeded())
+
+
 def _session_alive(session: Any) -> bool:
     # MoRI builds before IOEngineSession.alive() cannot tell.
     alive = getattr(session, "alive", None)
@@ -171,6 +176,8 @@ class MoRIIOWriter:
         self._transfer_states: dict[TransferId, WriteTransferState] = {}
         self._defer_timeout = worker.moriio_config.defer_timeout
         self._handled_fences: OrderedDict[str, None] = OrderedDict()
+        # Statuses of aborted, started transfers whose writes were not over.
+        self._aborted_statuses: dict[TransferId, list[Any]] = {}
 
     @property
     def worker(self) -> "MoRIIOConnectorWorker":
@@ -524,19 +531,27 @@ class MoRIIOWriter:
     ) -> None:
         """A decode fenced this rank and freed the blocks of transfer_ids.
 
-        Cancel them now, so no queued task of theirs posts, and release their
-        source blocks. The reset and the ack run on the write thread, after
-        any post in progress returned: nothing of theirs is posted after the
-        ack, which is what lets the decode unfence.
+        Cancel them now, so no queued task of theirs posts. One that never
+        started is released here; the write thread ends a started one after
+        the posts in progress, then resets the connections and acks: nothing
+        of theirs is posted, or still reads its source blocks, after the ack.
         """
         wrapper = self.worker.moriio_wrapper
+        started: list[TransferId] = []
         for transfer_id in transfer_ids:
             with self._write_state_lock:
-                state = self._transfer_states.pop(transfer_id, None)
+                state = self._transfer_states.get(transfer_id)
                 if state is not None:
                     state.cancelled = True
                 with wrapper.lock:
-                    info = wrapper.done_remote_allocate_req_dict.pop(transfer_id, None)
+                    info = wrapper.done_remote_allocate_req_dict.get(transfer_id)
+                    if (state is not None and state.submit_started) or (
+                        info is not None and info.completion_notified
+                    ):
+                        started.append(transfer_id)
+                        continue
+                    self._transfer_states.pop(transfer_id, None)
+                    wrapper.done_remote_allocate_req_dict.pop(transfer_id, None)
                     if not wrapper._is_transfer_terminal_locked(transfer_id):
                         wrapper._mark_transfer_terminal_locked(transfer_id)
                         if info is not None or state is not None:
@@ -546,33 +561,82 @@ class MoRIIOWriter:
                 self._sealed_writes.pop(transfer_id, None)
                 self._unconnected.discard(transfer_id)
         self.ensure_worker_started()
-        self._write_task_q.put(
-            _FenceAbort(fence_id, transfer_ids, consumer_keys, reply)
-        )
+        self._write_task_q.put(_FenceAbort(fence_id, started, consumer_keys, reply))
 
     def _run_fence_abort(self, abort: _FenceAbort) -> None:
-        """Reset this rank's connections to the decode, then ack. No ack if
-        the reset raised: the decode re-sends the abort and stays fenced."""
+        """On the write thread: reset this rank's connections to the decode,
+        end the started transfers once their posted writes completed, then
+        ack. No ack without a reset that cut every connection, or while a
+        started transfer's writes are not known to be over: the decode
+        re-sends the abort and keeps this rank fenced."""
         if abort.fence_id not in self._handled_fences:
             engine = self.worker.moriio_engine
-            if engine is not None and hasattr(engine, "fence_remote_engine"):
-                try:
-                    for key in abort.consumer_keys:
-                        engine.fence_remote_engine(key)
-                        engine.unfence_remote_engine(key)
-                except Exception:
-                    logger.exception("Fence abort %s: reset failed", abort.fence_id)
-                    return
+            if engine is None or not hasattr(engine, "fence_remote_engine"):
+                logger.warning(
+                    "Fence abort %s: this MoRI cannot reset connections; "
+                    "not acking (both sides need MoRI v1.2.6+)",
+                    abort.fence_id,
+                )
+                return
+            try:
+                for key in abort.consumer_keys:
+                    result = engine.fence_remote_engine(key)
+                    engine.unfence_remote_engine(key)
+                    if result.endpoints_failed:
+                        raise MoRIIOError(f"{key}: {result.message}")
+            except Exception:
+                logger.exception("Fence abort %s: reset failed", abort.fence_id)
+                return
+            if not all(self._end_started_transfer(t) for t in abort.transfer_ids):
+                return
             self._handled_fences[abort.fence_id] = None
             while len(self._handled_fences) > _MAX_HANDLED_FENCES:
                 self._handled_fences.popitem(last=False)
+        self._ack_fence(abort.fence_id, abort.reply)
+
+    def _end_started_transfer(self, transfer_id: TransferId) -> bool:
+        """Release a cancelled, started transfer's source blocks once all of
+        its posted writes completed (succeeded or failed). False, and still
+        owned, while that is not known; its completion path stays out."""
+        wrapper = self.worker.moriio_wrapper
+        with self._write_state_lock:
+            info = wrapper.done_remote_allocate_req_dict.get(transfer_id)
+            if info is None:
+                return True
+            statuses = self._aborted_statuses.pop(transfer_id, None)
+            if statuses is None:
+                if info.completion_notified:
+                    return True  # its completion path owns it
+                info.completion_notified = True
+                statuses = list(info.transfer_statuses)
+                info.transfer_statuses.clear()
+        try:
+            wrapper.waiting_for_transfer_complete(statuses, fail_fast=False)
+        except Exception:
+            if any(_status_pending(s) for s in statuses):
+                with self._write_state_lock:
+                    self._aborted_statuses[transfer_id] = statuses
+                logger.warning(
+                    "Fence abort: writes of %s still in flight; keeping it",
+                    transfer_id,
+                )
+                return False
+        with wrapper.lock:
+            wrapper.done_remote_allocate_req_dict.pop(transfer_id, None)
+            if not wrapper._is_transfer_terminal_locked(transfer_id):
+                wrapper._mark_transfer_terminal_locked(transfer_id)
+                wrapper.done_req_ids.append(MoRIIOTransferAck(transfer_id))
+        self._clear_transfer_state(transfer_id)
+        return True
+
+    def _ack_fence(self, fence_id: str, reply: tuple[str, int]) -> None:
         wrapper = self.worker.moriio_wrapper
         pp_rank, tp_rank, writers = wrapper.writer_rank
         try:
             wrapper.send_notify(
-                abort.fence_id,
-                abort.reply[0],
-                abort.reply[1],
+                fence_id,
+                reply[0],
+                reply[1],
                 message_type="fence_ack",
                 message_fields={
                     "sender": [pp_rank, tp_rank],
@@ -581,7 +645,7 @@ class MoRIIOWriter:
                 },
             )
         except Exception:
-            logger.exception("Fence abort %s: ack failed", abort.fence_id)
+            logger.exception("Fence abort %s: ack failed", fence_id)
 
     def _mark_request_done(self, transfer_id: str) -> None:
         """Release a failed transfer's source blocks exactly once.
@@ -720,33 +784,38 @@ class MoRIIOWriter:
 
         for target, target_engine_id in zip(targets, engine_ids):
             # Get or create sessions
-            sessions, remote_moriio_meta = self.worker._get_built_session(
-                target_engine_id
-            )
-            if not all(_session_alive(s) for s in sessions):
+            for rebuild in (False, True):
+                sessions, remote_moriio_meta = (
+                    self.worker._get_built_session(target_engine_id, rebuild=True)
+                    if rebuild
+                    else self.worker._get_built_session(target_engine_id)
+                )
+                if is_mamba:
+                    plans = self._prepare_mamba_transfer_plans(
+                        task, request_info, target, remote_moriio_meta, target_engine_id
+                    )
+                else:
+                    plans = [
+                        self._prepare_transfer_plan(
+                            task,
+                            request_info,
+                            remote_moriio_meta,
+                            remote_engine_id=target_engine_id,
+                            target=target,
+                            tp_mapping=layer_mapping,
+                        )
+                    ]
+                if rebuild or all(
+                    _session_alive(sessions[p.sess_idx])
+                    for p in plans
+                    if p.transfer_sizes
+                ):
+                    break
                 # The decode fenced this rank or the connection failed: a
                 # dead session only fails, so open new ones.
                 logger.warning(
                     "MoRI-IO session to %s is down; rebuilding it", target_engine_id
                 )
-                sessions, remote_moriio_meta = self.worker._get_built_session(
-                    target_engine_id, rebuild=True
-                )
-            if is_mamba:
-                plans = self._prepare_mamba_transfer_plans(
-                    task, request_info, target, remote_moriio_meta, target_engine_id
-                )
-            else:
-                plans = [
-                    self._prepare_transfer_plan(
-                        task,
-                        request_info,
-                        remote_moriio_meta,
-                        remote_engine_id=target_engine_id,
-                        target=target,
-                        tp_mapping=layer_mapping,
-                    )
-                ]
             for plan in plans:
                 if task.transfer_state is None:
                     statuses = self._do_layer_write(plan, sessions)
@@ -1710,9 +1779,10 @@ class MoRIIOWrapper:
         keys, host, port = (
             data.get(k) for k in ("consumer_keys", "reply_host", "reply_port")
         )
-        handler = self.fence_abort_handler
+        handler, boot = self.fence_abort_handler, data.get("boot")
         if (
             handler is None
+            or not isinstance(boot, str)
             or not isinstance(fence_id, str)
             or not isinstance(transfer_ids, list)
             or not all(isinstance(t, str) for t in transfer_ids)
@@ -1721,6 +1791,22 @@ class MoRIIOWrapper:
             or not isinstance(host, str)
             or not isinstance(port, int)
         ):
+            return
+        if boot != self.boot_id:
+            # The fenced incarnation is gone: say so, touch nothing.
+            pp_rank, tp_rank, writers = self.writer_rank
+            with contextlib.suppress(Exception):
+                self.send_notify(
+                    fence_id,
+                    host,
+                    port,
+                    message_type="fence_ack",
+                    message_fields={
+                        "sender": [pp_rank, tp_rank],
+                        "num_writers": writers,
+                        "boot": self.boot_id,
+                    },
+                )
             return
         handler(fence_id, transfer_ids, keys, (host, port))
 

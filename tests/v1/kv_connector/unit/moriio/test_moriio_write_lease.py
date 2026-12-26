@@ -506,6 +506,7 @@ def test_prefill_worker_sends_batched_heartbeats(monkeypatch, role):
     worker.moriio_config.local_ip, worker.moriio_config.handshake_port = "p", 1
     worker.dp_rank, worker.world_size, worker.pp_size = 0, 2, 1
     worker._incarnation = "boot"
+    worker._write_heartbeat_decode_tp = {}
 
     def alloc(transfer_id, offer=True):
         fields = {"heartbeat_port": port, "kv_lease_duration": LEASE_S}

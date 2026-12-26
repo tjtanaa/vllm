@@ -4,6 +4,7 @@
 notify port refused or unanswered) and frees the blocks of its receives only
 when every decode worker's MoRI fence of every writer key is ok."""
 
+import os
 import queue
 import threading
 import time
@@ -30,6 +31,7 @@ from vllm.v1.request import RequestStatus
 
 from ..utils import create_model_runner_output, create_scheduler
 from .test_moriio_connector import create_vllm_config as create_moriio_config
+from .test_moriio_write_abort import _run
 from .test_moriio_write_abort import _setup as _setup_writer
 from .test_moriio_write_lease import EXTENSION_S, INTERVAL_S, _Sock
 from .test_moriio_write_lease import _Decode as _LeaseDecode
@@ -42,6 +44,12 @@ P_RESTARTED = WriterManifest("127.0.0.1", 9000, 0, 2, 1, "boot-y")
 
 
 # ---------------------------------------------------------------- keys
+
+
+def test_incarnation_is_stable_in_a_process_and_names_its_engine():
+    one = moriio_common.process_incarnation("123")
+    assert one == moriio_common.process_incarnation("123")
+    assert one.startswith(f"123.{os.getppid()}.")
 
 
 def test_prefill_key_names_its_incarnation():
@@ -127,20 +135,31 @@ def test_decode_rank_fences_exactly_the_prefill_ranks_that_write_to_it(
     p_tp, d_tp, d_rank, mla, writers
 ):
     worker = _decode_worker(d_rank, d_tp, mla=mla)
-    manifest = WriterManifest("h", 1, 0, p_tp, 2, "b")
+    manifest = WriterManifest("h", 1, 0, p_tp, 2, "b", decode_tp=d_tp)
     keys = worker._fence_writer_keys(manifest)
     assert keys == [manifest.key(p, s) for p in writers for s in range(2)]
 
 
+@pytest.mark.parametrize("decode_tp", [0, 4])
+def test_prefill_that_maps_onto_another_decode_tp_holds(decode_tp):
+    """P mapped its writes onto a decode TP size this decode does not have
+    (wrong or missing request metadata): its writers are not the ones the
+    decode would derive, so nothing is freed."""
+    worker = _decode_worker(1, 2)
+    manifest = WriterManifest("h", 1, 0, 2, 1, "b", decode_tp=decode_tp)
+    assert worker._fence_writer_keys(manifest) is None
+
+
 def test_mamba_makes_every_candidate_a_writer():
     worker = _decode_worker(0, 1, mla=True, mamba=True)
-    manifest = WriterManifest("h", 1, 0, 4, 1, "b")
+    manifest = WriterManifest("h", 1, 0, 4, 1, "b", decode_tp=1)
     assert worker._fence_writer_keys(manifest) == [manifest.key(p, 0) for p in range(4)]
 
 
 def test_unmappable_topology_holds():
     worker = _decode_worker(0, 2, heads=3)
-    assert worker._fence_writer_keys(WriterManifest("h", 1, 0, 3, 1, "b")) is None
+    manifest = WriterManifest("h", 1, 0, 3, 1, "b", decode_tp=2)
+    assert worker._fence_writer_keys(manifest) is None
 
 
 # ------------------------------------------------- decode worker fences
@@ -199,7 +218,7 @@ def _wait_ready(worker, timeout=5.0):
     return set()
 
 
-M1 = WriterManifest("h", 1, 0, 1, 1, "b")  # one writer key for a TP1 decode
+M1 = WriterManifest("h", 1, 0, 1, 1, "b", decode_tp=1)  # one key, TP1 decode
 
 
 def test_ok_fence_frees_after_the_delay():
@@ -228,7 +247,25 @@ def test_never_ok_holds_for_good():
     worker._submit_fence(("fence", WriteFenceOrder("f1", M1, {"a"})))
     assert _wait_ready(worker, timeout=1.5) == set()
     assert ("unfence", M1.key(0, 0)) not in engine.calls
-    worker._submit_fence(("unfence", "f1"))  # end the retries
+    engine.results[M1.key(0, 0)] = True  # end the retries
+    assert _wait_ready(worker, timeout=70) == {"a"}
+
+
+def test_unfence_waits_for_a_fence_still_being_retried():
+    """The prefill acked while this worker's fence was not ok yet: the key
+    stays fenced and the fence retried; once ok the blocks are freed, and
+    only then is it lifted."""
+    engine = _Engine({M1.key(0, 0): [False, True]})
+    worker = _fencer(engine)
+    worker._submit_fence(("fence", WriteFenceOrder("f1", M1, {"a"})))
+    worker._submit_fence(("unfence", "f1"))
+    time.sleep(0.3)
+    assert ("unfence", M1.key(0, 0)) not in engine.calls
+    assert _wait_ready(worker, timeout=3) == {"a"}
+    end = time.monotonic() + 3
+    while ("unfence", M1.key(0, 0)) not in engine.calls and time.monotonic() < end:
+        time.sleep(0.01)
+    assert engine.calls[-1] == ("unfence", M1.key(0, 0))
 
 
 def test_slow_fence_call_does_not_block_the_step():
@@ -330,9 +367,59 @@ def test_no_ack_if_the_reset_failed():
     assert sent == [] and "f1" not in h.writer._handled_fences
 
 
+def test_no_ack_if_the_reset_could_not_cut_every_connection():
+    h = _setup_writer()
+    h.worker.moriio_engine = SimpleNamespace(
+        fence_remote_engine=lambda key: SimpleNamespace(
+            endpoints_failed=1, message="uncut"
+        ),
+        unfence_remote_engine=lambda key: True,
+    )
+    sent = []
+    vars(h.wrapper).update(send_notify=lambda *a, **k: sent.append(a))
+    h.writer.submit_fence_abort("f1", ["transfer"], ["consumer:k"], ("d", 1))
+    h.writer._run_fence_abort(h.writer._write_task_q.get_nowait())
+    assert sent == []
+
+
+def test_prefill_without_the_fence_api_does_not_ack():
+    """It cannot reset its connections; both sides need MoRI v1.2.6+."""
+    h = _setup_writer()
+    h.worker.moriio_engine = SimpleNamespace()
+    sent = []
+    vars(h.wrapper).update(send_notify=lambda *a, **k: sent.append(a))
+    h.writer.submit_fence_abort("f1", ["transfer"], ["consumer:k"], ("d", 1))
+    h.writer._run_fence_abort(h.writer._write_task_q.get_nowait())
+    assert sent == []
+
+
+def test_started_transfer_with_writes_in_flight_is_kept_until_they_end():
+    """A posted write the reset did not complete yet may still read the
+    source blocks: no release and no ack until it is over; the re-sent
+    abort then finishes it."""
+    h = _setup_writer()
+    h.worker.moriio_engine = _Engine()
+    done = {"v": False}
+    pending = SimpleNamespace(Failed=lambda: False, Succeeded=lambda: done["v"])
+    h.wrapper._transfer_timeout = 0.05
+    sent = []
+    vars(h.wrapper).update(send_notify=lambda *a, **k: sent.append(a))
+    _run(h)  # one write posted
+    h.allocation.transfer_statuses[:] = [pending]
+    h.writer.submit_fence_abort("f1", ["transfer"], ["consumer:k"], ("d", 1))
+    abort = h.writer._write_task_q.get_nowait()
+    h.writer._run_fence_abort(abort)
+    assert sent == [] and h.wrapper.done_req_ids == []
+    done["v"] = True
+    h.writer._run_fence_abort(abort)
+    assert [a.transfer_id for a in h.wrapper.done_req_ids] == ["transfer"]
+    assert len(sent) == 1
+
+
 def test_abort_is_acked_only_after_a_post_in_progress_returned():
-    """The write thread posts; the abort runs on it, so the ack cannot pass
-    a post of an aborted transfer."""
+    """The write thread posts; the abort runs on it, so neither the ack nor
+    the release of the source blocks can pass a post of an aborted
+    transfer."""
     h = _setup_writer()
     h.worker.moriio_engine = _Engine()
     reached, resume = threading.Event(), threading.Event()
@@ -354,20 +441,29 @@ def test_abort_is_acked_only_after_a_post_in_progress_returned():
     assert reached.wait(5)
     h.writer.submit_fence_abort("f1", ["transfer"], [], ("d", 1))
     abort = h.writer._write_task_q.get_nowait()
+    assert h.wrapper.done_req_ids == []  # source blocks still in use
     # The write thread is busy with the post: the abort waits behind it.
     resume.set()
     t.join(5)
     h.writer._run_fence_abort(abort)
     assert order.index("posted") < order.index("fence_ack")
+    assert [a.transfer_id for a in h.wrapper.done_req_ids] == ["transfer"]
 
 
 def test_prefill_listener_hands_valid_aborts_to_the_writer(role):
     role(moriio_common.ROLE.PRODUCER)
     wrapper = MoRIIOWrapper()
-    got = []
+    wrapper.boot_id = "boot-x"
+    got, acks = [], []
     wrapper.fence_abort_handler = lambda *a: got.append(a)
+    vars(wrapper).update(
+        send_notify=lambda fid, h, p, message_type, message_fields: acks.append(
+            (fid, message_type, message_fields["boot"])
+        )
+    )
     good = {
         "type": "fence_abort",
+        "boot": "boot-x",
         "fence_id": "f",
         "transfer_ids": ["t"],
         "consumer_keys": ["k"],
@@ -377,7 +473,11 @@ def test_prefill_listener_hands_valid_aborts_to_the_writer(role):
     wrapper._handle_message(msgpack.dumps(good))
     wrapper._handle_message(msgpack.dumps(good | {"transfer_ids": [1]}))
     wrapper._handle_message(msgpack.dumps(good | {"reply_port": "1"}))
-    assert got == [("f", ["t"], ["k"], ("d", 1))]
+    assert got == [("f", ["t"], ["k"], ("d", 1))] and acks == []
+    # An abort for an earlier incarnation: answered with this one's boot id,
+    # and nothing of this process is touched.
+    wrapper._handle_message(msgpack.dumps(good | {"boot": "boot-old"}))
+    assert len(got) == 1 and acks == [("f", "fence_ack", "boot-x")]
 
 
 # -------------------------------------------------- decode scheduler
@@ -518,22 +618,21 @@ def test_receive_without_a_manifest_is_held_not_fenced(fence):
 
 
 def test_fence_includes_the_incarnations_other_receives_only(fence):
-    """Same address: the dead incarnation's receives (and one granted before
-    its last heartbeat without a manifest) are fenced; a restarted
-    incarnation's receive, and one granted after the last heartbeat, are
-    not."""
+    """Same address: only receives a heartbeat tied to the fenced
+    incarnation are fenced; a restarted incarnation's receive, and receives
+    no heartbeat tied to any incarnation, stay as they are."""
     f = fence
     port = f.decode.add("a").kv_transfer_params  # noqa: F841
     conn = f.conn
     addr = conn._write_recv_peers[next(iter(conn._write_recv_peers))][0]
     host, port = addr
-    b = f.decode.add("b", host=host, port=port)  # no manifest, before heard
+    b = f.decode.add("b", host=host, port=port)  # no manifest
     f.decode.clock.now += 1
     _renew(f, "a")
     f.decode.clock.now += 1
     c = f.decode.add("c", host=host, port=port)
     _renew(f, "c", P_RESTARTED)
-    d = f.decode.add("d", host=host, port=port)  # no manifest, after heard
+    d = f.decode.add("d", host=host, port=port)  # no manifest
     a = next(
         r
         for r in f.decode.scheduler.requests.values()
@@ -546,10 +645,30 @@ def test_fence_includes_the_incarnations_other_receives_only(fence):
             f.decode.step(heartbeat={"c"})
             break
         time.sleep(0.01)
-    assert f.decode.fences and f.decode.fences[0].transfer_ids == {"a", "b"}
-    assert b.status == RequestStatus.FINISHED_ERROR
+    assert f.decode.fences and f.decode.fences[0].transfer_ids == {"a"}
+    assert b.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert c.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert d.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+
+def test_same_incarnation_receive_mapped_onto_another_decode_tp_is_left(fence):
+    """Its writers differ from the triggering receive's: fencing those keys
+    says nothing about it, so it is not freed with them."""
+    f = fence
+    a = f.decode.add("a")
+    host, port = f.conn._write_recv_peers[a.request_id][0]
+    b = f.decode.add("b", host=host, port=port)
+    other = WriterManifest(P.ip, P.handshake_port, P.dp_rank, 2, 1, P.boot, 4)
+    f.decode.step(heartbeat={"a", "b"}, manifests={"a": P, "b": other})
+    f.decode.clock.now += EXTENSION_S + 1
+    for _ in range(60):
+        f.decode.step(heartbeat={"b"}, manifests={"b": other})
+        if a.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
+            f.decode.step(heartbeat={"b"}, manifests={"b": other})
+            break
+        time.sleep(0.01)
+    assert f.decode.fences and f.decode.fences[0].transfer_ids == {"a"}
+    assert b.status == RequestStatus.WAITING_FOR_REMOTE_KVS
 
 
 def _fenced(f):

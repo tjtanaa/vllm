@@ -524,8 +524,9 @@ class MoRIIOConfig:
             recv_abort_timeout=recv_abort_timeout,
             write_fence=str(extra_config.get("write_fence", "false")).lower().strip()
             in ("true", "1"),
-            write_fence_free_delay=float(
-                extra_config.get("write_fence_free_delay", 1.0)
+            write_fence_free_delay=_positive_finite_timeout(
+                "kv_connector_extra_config.write_fence_free_delay",
+                extra_config.get("write_fence_free_delay", 1.0),
             ),
         )
 
@@ -671,6 +672,19 @@ def moriio_engine_key(
     return key + f":i{incarnation}" if incarnation else key
 
 
+def process_incarnation(instance_id: str) -> str:
+    """An id shared by the workers of one engine and new when it restarts:
+    the config's instance id, and the pid and start time of the engine
+    process that started the workers (their parent)."""
+    ppid = os.getppid()
+    try:
+        with open(f"/proc/{ppid}/stat") as f:
+            start = f.read().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        start = "0"
+    return f"{instance_id}.{ppid}.{start}"
+
+
 @dataclass(frozen=True, slots=True)
 class WriterManifest:
     """A prefill's writers, from its WRITE heartbeat: its engine keys are
@@ -686,6 +700,9 @@ class WriterManifest:
     tp_size: int
     pp_size: int
     boot: str
+    # The decode TP size the prefill maps its writes onto (0: not one size
+    # for the transfers of the heartbeat); a decode of another size holds.
+    decode_tp: int = 0
 
     @classmethod
     def parse(cls, data: Any) -> "WriterManifest | None":
@@ -699,6 +716,7 @@ class WriterManifest:
                 int(data["tp"]),
                 int(data["pp"]),
                 str(data["boot"]),
+                int(data.get("dtp", 0)),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -719,7 +737,12 @@ class WriterManifest:
             "tp": self.tp_size,
             "pp": self.pp_size,
             "boot": self.boot,
+            "dtp": self.decode_tp,
         }
+
+    @property
+    def incarnation(self) -> tuple[str, int, int, str]:
+        return (self.ip, self.handshake_port, self.dp_rank, self.boot)
 
     def key(self, tp_rank: int, pp_rank: int) -> str:
         return moriio_engine_key(
@@ -821,6 +844,8 @@ class MoRIIOConnectorMetadata(KVConnectorMetadata):
         # WRITE producer: transfers to start renewing, with the decode's
         # hosts and per-pod DP size, and transfers to stop renewing.
         self.heartbeat_start: dict[TransferId, tuple[list[str], int]] = {}
+        # The decode TP size each started transfer is written onto.
+        self.heartbeat_decode_tp: dict[TransferId, int] = {}
         self.heartbeat_stop: set[TransferId] = set()
         # WRITE consumer: receives that every prefill rank cancelled before
         # writing them, which every decode worker reports done.

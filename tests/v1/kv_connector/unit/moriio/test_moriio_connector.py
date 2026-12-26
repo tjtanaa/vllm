@@ -179,6 +179,7 @@ def _write_producer_scheduler(block_size: int = 1) -> Any:
     scheduler._reqs_need_send = {}
     scheduler._write_heartbeat_deadlines = {}
     scheduler._write_heartbeat_start = {}
+    scheduler._write_heartbeat_decode_tp = {}
     scheduler._write_heartbeat_stop = set()
     return scheduler
 

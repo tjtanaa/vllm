@@ -75,6 +75,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     moriio_engine_key,
     parse_moriio_zmq_address,
     pod_index,
+    process_incarnation,
     resolve_host_ip,
     set_role,
     supports_zero_submit_abort,
@@ -230,7 +231,7 @@ class _PrefillProbe:
             return "accepted"
         if err == errno.ECONNREFUSED:
             return "refused"
-        if err in (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ETIMEDOUT):
+        if err in (errno.EHOSTUNREACH, errno.ETIMEDOUT):
             return "unreachable"
         return "error"
 
@@ -1217,7 +1218,6 @@ class MoRIIOConnectorScheduler:
                 "(v1.2.6+); it is off and blocks of a dead prefill stay held."
             )
             self._write_fence = False
-        self._write_recv_alloc_at: dict[ReqId, float] = {}
         self._write_recv_manifest: dict[ReqId, WriterManifest] = {}
         # Receives whose probe got a dead answer at their last lease expiry.
         self._write_probe_dead: set[ReqId] = set()
@@ -1236,6 +1236,7 @@ class MoRIIOConnectorScheduler:
         self._write_heartbeat_reqs: dict[ReqId, TransferId] = {}
         self._write_heartbeat_deadlines: dict[ReqId, float] = {}
         self._write_heartbeat_start: dict[TransferId, tuple[list[str], int]] = {}
+        self._write_heartbeat_decode_tp: dict[TransferId, int] = {}
         self._write_heartbeat_stop: set[TransferId] = set()
         self._write_heartbeat_after_finish = self._defer_timeout + float(
             self.kv_transfer_config.kv_connector_extra_config.get(
@@ -1429,6 +1430,10 @@ class MoRIIOConnectorScheduler:
             return
         self._write_heartbeat_reqs[request_id] = transfer_id
         self._write_heartbeat_start[transfer_id] = (hosts, dp_local)
+        self._write_heartbeat_decode_tp[transfer_id] = (
+            int(params.get("remote_tp_size") or params.get("tp_size") or 0)
+            or self.tp_size
+        )
 
     def _write_stop_heartbeat(self, request_id: ReqId) -> None:
         transfer_id = self._write_heartbeat_reqs.pop(request_id, None)
@@ -1436,6 +1441,7 @@ class MoRIIOConnectorScheduler:
         if transfer_id is not None:
             # Also drops an offer the worker already holds.
             self._write_heartbeat_start.pop(transfer_id, None)
+            self._write_heartbeat_decode_tp.pop(transfer_id, None)
             self._write_heartbeat_stop.add(transfer_id)
 
     def write_heartbeat_on_finished(self, request_id: ReqId, delay_free: bool) -> None:
@@ -1655,8 +1661,6 @@ class MoRIIOConnectorScheduler:
             self._write_recvs_in_flight.setdefault(
                 request_id, time.monotonic() + window
             )
-            if self._write_fence:
-                self._write_recv_alloc_at.setdefault(request_id, time.monotonic())
         if params.get("do_remote_decode") and self.mode == MoRIIOMode.WRITE:
             local_block_ids: BlockIds = blocks.get_block_ids()
             self._reqs_need_save[request.request_id] = (request, local_block_ids)
@@ -2358,7 +2362,9 @@ class MoRIIOConnectorScheduler:
             self._write_stop_heartbeat(req_id)
         meta.heartbeat_start = self._write_heartbeat_start
         meta.heartbeat_stop = self._write_heartbeat_stop
+        meta.heartbeat_decode_tp = self._write_heartbeat_decode_tp
         self._write_heartbeat_start = {}
+        self._write_heartbeat_decode_tp = {}
         self._write_heartbeat_stop = set()
 
         return meta
@@ -2750,14 +2756,12 @@ class MoRIIOConnectorScheduler:
 
     def _order_write_fence(self, req_id: ReqId, expired: set[ReqId]) -> None:
         """Fence the incarnation that renewed req_id: fail every receive it
-        may still write on this decode, and free them once every worker's
-        fence is ok. A receive without a manifest is included only if it was
-        allocated before that incarnation's last heartbeat, so it cannot be
-        one a restarted prefill at the same address is writing."""
+        renewed on this decode with the same manifest (writers and decode TP
+        size), and free them once every worker's fence is ok. Any other
+        receive stays as it is."""
         manifest = self._write_recv_manifest[req_id]
         addr = self._write_recv_peers[req_id][0]
         targets = list(self._write_recv_peers[req_id])
-        heard = self._write_recv_heard.get(req_id, 0.0)
         parked = {r for r, _ in self._write_parked.get(addr, ())}
         members: list[ReqId] = []
         for other, peers in self._write_recv_peers.items():
@@ -2769,13 +2773,8 @@ class MoRIIOConnectorScheduler:
                 or other not in self._write_recvs_in_flight
             ):
                 continue
-            other_manifest = self._write_recv_manifest.get(other)
-            if other_manifest is not None:
-                if other_manifest != manifest:
-                    continue
-            elif self._write_recv_alloc_at.get(other, math.inf) >= heard:
-                continue
-            members.append(other)
+            if self._write_recv_manifest.get(other) == manifest:
+                members.append(other)
         transfer_ids = [
             self.request_id_to_transfer_id[r]
             for r in members
@@ -2794,6 +2793,7 @@ class MoRIIOConnectorScheduler:
             {
                 "type": "fence_abort",
                 "fence_id": fence_id,
+                "boot": manifest.boot,
                 "transfer_ids": transfer_ids,
                 "consumer_keys": [
                     moriio_engine_key(
@@ -3086,7 +3086,6 @@ class MoRIIOConnectorScheduler:
                 self._write_recvs_cancelled.discard(req_id)
                 self._write_recv_expired_at.pop(req_id, None)
                 if self._write_fence:
-                    self._write_recv_alloc_at.pop(req_id, None)
                     self._write_recv_manifest.pop(req_id, None)
                     self._write_probe_dead.discard(req_id)
                     self._write_fenced_reqs.discard(req_id)
@@ -3287,7 +3286,11 @@ class MoRIIOConnectorWorker:
         role = "producer" if self.is_producer else "consumer"
         # A prefill's key names its incarnation (see moriio_engine_key); PP
         # stages need distinct keys.
-        self._incarnation = str(vllm_config.instance_id) if self.is_producer else ""
+        self._incarnation = (
+            process_incarnation(str(vllm_config.instance_id))
+            if self.is_producer
+            else ""
+        )
         engine_key = moriio_engine_key(
             role,
             self.moriio_config.local_ip,
@@ -3452,6 +3455,7 @@ class MoRIIOConnectorWorker:
         self._written_transfer_ids: set[TransferId] = set()
         self._write_heartbeat_due: dict[str, float] = {}
         self._write_heartbeat_socks: dict[str, zmq.Socket] = {}
+        self._write_heartbeat_decode_tp: dict[TransferId, int] = {}
         # write_fence (decode): every receive this worker reported (done,
         # failed, cancelled or fenced) while it is mapped, so a fence report
         # never counts a worker twice, even after the terminal history forgot
@@ -4782,8 +4786,7 @@ class MoRIIOConnectorWorker:
                     if self._write_fence:
                         self._reported_write_recvs.add(transfer_id)
 
-    @property
-    def _writer_manifest(self) -> dict[str, Any]:
+    def _writer_manifest(self, decode_tp: int) -> dict[str, Any]:
         """This prefill's writers, for a decode that may fence them."""
         return WriterManifest(
             self.moriio_config.local_ip,
@@ -4792,6 +4795,7 @@ class MoRIIOConnectorWorker:
             self.world_size,
             self.pp_size,
             self._incarnation,
+            decode_tp,
         ).to_msg()
 
     # ---- write_fence (decode worker) ----
@@ -4821,7 +4825,10 @@ class MoRIIOConnectorWorker:
     def _fence_writer_keys(self, manifest: WriterManifest) -> list[str] | None:
         """Keys of the prefill ranks that write to this decode rank: the
         inverse of compute_write_tp_mapping over this model's cache kinds,
-        on every pipeline stage. None if it cannot be computed."""
+        on every pipeline stage. None if it cannot be computed, or if the
+        prefill maps its writes onto another decode TP size."""
+        if manifest.decode_tp != self.world_size:
+            return None
         try:
             kinds = set()
             for name in self.kv_caches:
@@ -4861,24 +4868,27 @@ class MoRIIOConnectorWorker:
         all keys means the blocks are free after write_fence_free_delay.
         Not ok keeps the keys fenced and the blocks held, and retries with a
         backoff (1 s doubling to 60 s): over xGMI a fence can turn ok later.
+        An unfence waits for its fence to be ok, and is retried if it fails.
         """
         pending: dict[str, tuple[WriteFenceOrder, list[str], float, float]] = {}
+        unfence: set[str] = set()
         while True:
             try:
-                self._fence_step(pending)
+                self._fence_step(pending, unfence)
             except Exception:
                 # Keep the thread: a failed step only leaves blocks held.
                 logger.exception("MoRI-IO write_fence step failed")
                 time.sleep(1.0)
 
     def _fence_step(
-        self, pending: dict[str, tuple[WriteFenceOrder, list[str], float, float]]
+        self,
+        pending: dict[str, tuple[WriteFenceOrder, list[str], float, float]],
+        unfence: set[str],
     ) -> None:
         timeout = None
-        if pending:
-            timeout = max(
-                0.0, min(at for _, _, at, _ in pending.values()) - time.monotonic()
-            )
+        if pending or unfence:
+            due = min((at for _, _, at, _ in pending.values()), default=math.inf)
+            timeout = max(0.0, min(due - time.monotonic(), 1.0))
         try:
             kind, item = self._fence_q.get(timeout=timeout)
         except queue.Empty:
@@ -4888,8 +4898,7 @@ class MoRIIOConnectorWorker:
                 self._fence_refs.setdefault(key, set()).add(item.fence_id)
             pending[item.fence_id] = (item, keys, 0.0, 1.0)
         elif kind == "unfence":
-            pending.pop(item, None)
-            self._unfence_id(item)
+            unfence.add(item)
         now = time.monotonic()
         for fence_id, (order, keys, at, backoff) in list(pending.items()):
             if at > now:
@@ -4901,6 +4910,9 @@ class MoRIIOConnectorWorker:
                     self._fence_ready.append((free_at, set(order.transfer_ids)))
             else:
                 pending[fence_id] = (order, keys, now + backoff, min(backoff * 2, 60.0))
+        for fence_id in list(unfence - pending.keys()):
+            if self._unfence_id(fence_id):
+                unfence.discard(fence_id)
 
     def _fence_keys(self, fence_id: str, keys: list[str]) -> bool:
         engine = self.moriio_engine
@@ -4936,19 +4948,26 @@ class MoRIIOConnectorWorker:
             ok = ok and bool(result.ok)
         return ok
 
-    def _unfence_id(self, fence_id: str) -> None:
+    def _unfence_id(self, fence_id: str) -> bool:
+        """Drop fence_id's references; unfence keys no other fence holds.
+        False if an unfence failed: that key keeps its reference."""
         engine = self.moriio_engine
+        done = True
         for key, ids in list(self._fence_refs.items()):
             if fence_id not in ids:
                 continue
-            ids.discard(fence_id)
-            if not ids:
-                del self._fence_refs[key]
-                if engine is not None and hasattr(engine, "unfence_remote_engine"):
-                    try:
+            if len(ids) == 1:
+                try:
+                    if engine is not None and hasattr(engine, "unfence_remote_engine"):
                         engine.unfence_remote_engine(key)
-                    except Exception:
-                        logger.exception("MoRI-IO write_fence: unfence of %s", key)
+                except Exception:
+                    logger.exception("MoRI-IO write_fence: unfence of %s", key)
+                    done = False
+                    continue
+                del self._fence_refs[key]
+            else:
+                ids.discard(fence_id)
+        return done
 
     def _send_write_heartbeats(self, metadata: MoRIIOConnectorMetadata) -> None:
         """Renew this engine's WRITE transfers on their decodes: one message
@@ -4961,11 +4980,14 @@ class MoRIIOConnectorWorker:
             offers[transfer_id] = (dp_rank, offer)
             if len(offers) > _MAX_HEARTBEAT_OFFERS:
                 offers.popitem(last=False)
+        decode_tp = self._write_heartbeat_decode_tp
         for transfer_id in metadata.heartbeat_stop:
             heartbeats.pop(transfer_id, None)
             offers.pop(transfer_id, None)
+            decode_tp.pop(transfer_id, None)
         for transfer_id, (hosts, dp_local) in metadata.heartbeat_start.items():
             heartbeats[transfer_id] = (hosts, dp_local, None)
+        decode_tp.update(metadata.heartbeat_decode_tp)
         batches: dict[str, tuple[float, list[TransferId]]] = {}
         new: dict[str, list[TransferId]] = defaultdict(list)
         for transfer_id, (hosts, dp_local, target) in heartbeats.items():
@@ -5001,10 +5023,13 @@ class MoRIIOConnectorWorker:
                     self._write_heartbeat_socks[path] = sock
                 for i in range(0, len(transfer_ids), _MAX_HEARTBEAT_IDS_PER_MESSAGE):
                     batch = transfer_ids[i : i + _MAX_HEARTBEAT_IDS_PER_MESSAGE]
+                    sizes = {decode_tp.get(t, 0) for t in batch}
                     msg = {
                         "type": "heartbeat",
                         "transfer_ids": batch,
-                        "writers": self._writer_manifest,
+                        "writers": self._writer_manifest(
+                            sizes.pop() if len(sizes) == 1 else 0
+                        ),
                     }
                     sock.send(msgpack.dumps(msg), zmq.NOBLOCK)
             except zmq.Again:

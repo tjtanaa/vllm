@@ -627,7 +627,7 @@ def test_refused_write_handshake_fails_the_request_on_every_decode_rank(
         worker.remote_moriio_metadata = dict.fromkeys(handshakes)
         worker._get_built_session = lambda engine_id: ([engine_id], None)  # type: ignore[method-assign]
         writer._prepare_transfer_plan = lambda *args, **kwargs: SimpleNamespace(
-            transfer_sizes=[64]
+            transfer_sizes=[64], sess_idx=0
         )
 
         def do_layer_write(plan, sessions, state=None):
