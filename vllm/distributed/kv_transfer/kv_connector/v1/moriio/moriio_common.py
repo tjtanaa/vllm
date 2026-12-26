@@ -396,6 +396,10 @@ class MoRIIOConfig:
     post_batch_size: int = -1
     num_workers: int = 1
     backend: str = "rdma"
+    # write_fence (decode): opt-in, and seconds between an ok fence and
+    # freeing the blocks.
+    write_fence: bool = False
+    write_fence_free_delay: float = 1.0
 
     def later_stage_notify_ports(self) -> list[int]:
         """Notify ports of this worker's counterparts in the later pipeline
@@ -518,6 +522,11 @@ class MoRIIOConfig:
             transfer_timeout=transfer_timeout,
             defer_timeout=defer_timeout,
             recv_abort_timeout=recv_abort_timeout,
+            write_fence=str(extra_config.get("write_fence", "false")).lower().strip()
+            in ("true", "1"),
+            write_fence_free_delay=float(
+                extra_config.get("write_fence_free_delay", 1.0)
+            ),
         )
 
 
@@ -639,6 +648,104 @@ def get_peer_zmq_from_request_id(request_id: str, is_producer: bool) -> str | No
     return m.group(1)
 
 
+def moriio_engine_key(
+    role: str,
+    ip: str,
+    handshake_port: int,
+    tp_rank: int,
+    dp_rank: int,
+    pp_rank: int = 0,
+    pp_size: int = 1,
+    incarnation: str = "",
+) -> str:
+    """Key of a worker's MoRI IOEngine ("producer" or "consumer").
+
+    Peers learn it from the handshake (EngineDesc), never parse it. A
+    prefill's key carries its incarnation (VllmConfig.instance_id, new on
+    every start and the same on all of its ranks), so a restarted prefill is
+    a different MoRI peer: a fence of the old one never has to be lifted for
+    the new one. A decode derives the keys from the writer manifest."""
+    key = f"{role}:{ip}:{handshake_port}:tp{tp_rank}:dp{dp_rank}"
+    if pp_size > 1:
+        key += f":pp{pp_rank}"
+    return key + f":i{incarnation}" if incarnation else key
+
+
+@dataclass(frozen=True, slots=True)
+class WriterManifest:
+    """A prefill's writers, from its WRITE heartbeat: its engine keys are
+    moriio_engine_key("producer", ip, handshake_port, tp, dp_rank, pp,
+    pp_size, boot) for every tp < tp_size and pp < pp_size; boot is the
+    prefill's incarnation. All ranks are assumed to share TP rank 0's ip: a
+    stage on another host gets keys no decode knows, so it is never freed.
+    """
+
+    ip: str
+    handshake_port: int
+    dp_rank: int
+    tp_size: int
+    pp_size: int
+    boot: str
+
+    @classmethod
+    def parse(cls, data: Any) -> "WriterManifest | None":
+        if not isinstance(data, dict):
+            return None
+        try:
+            m = cls(
+                str(data["ip"]),
+                int(data["hs"]),
+                int(data["dp"]),
+                int(data["tp"]),
+                int(data["pp"]),
+                str(data["boot"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not (
+            0 < m.tp_size <= 1024
+            and 0 < m.pp_size <= 1024
+            and m.dp_rank >= 0
+            and m.boot
+        ):
+            return None
+        return m
+
+    def to_msg(self) -> dict[str, Any]:
+        return {
+            "ip": self.ip,
+            "hs": self.handshake_port,
+            "dp": self.dp_rank,
+            "tp": self.tp_size,
+            "pp": self.pp_size,
+            "boot": self.boot,
+        }
+
+    def key(self, tp_rank: int, pp_rank: int) -> str:
+        return moriio_engine_key(
+            "producer",
+            self.ip,
+            self.handshake_port,
+            tp_rank,
+            self.dp_rank,
+            pp_rank,
+            self.pp_size,
+            self.boot,
+        )
+
+
+@dataclass(slots=True)
+class WriteFenceOrder:
+    """write_fence: a decode fences a prefill that looks dead, so the blocks
+    of its receives can be freed. Each decode worker fences the keys of the
+    prefill ranks that write to it and reports transfer_ids done only if
+    every fence is ok."""
+
+    fence_id: str
+    manifest: WriterManifest
+    transfer_ids: set[TransferId]
+
+
 @dataclass(slots=True)
 class ReqMeta:
     """Metadata for a single request."""
@@ -680,6 +787,12 @@ class MoRIIOConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     cancel_votes: list[tuple[TransferId, tuple[int, int], int, str]] = field(
         default_factory=list
     )
+    # WRITE consumer (write_fence): writer manifests from heartbeats, and
+    # prefill ranks' acks of fence aborts: (fence_id, sender, writers, boot).
+    writer_manifests: dict[TransferId, WriterManifest] = field(default_factory=dict)
+    fence_acks: list[tuple[str, tuple[int, int], int, str]] = field(
+        default_factory=list
+    )
 
     def aggregate(
         self, other: KVConnectorWorkerMetadata
@@ -691,6 +804,8 @@ class MoRIIOConnectorWorkerMetadata(KVConnectorWorkerMetadata):
             self.heartbeat_transfer_ids | other.heartbeat_transfer_ids,
             self.written_transfer_ids | other.written_transfer_ids,
             self.cancel_votes + other.cancel_votes,
+            self.writer_manifests | other.writer_manifests,
+            self.fence_acks + other.fence_acks,
         )
 
 
@@ -710,6 +825,10 @@ class MoRIIOConnectorMetadata(KVConnectorMetadata):
         # WRITE consumer: receives that every prefill rank cancelled before
         # writing them, which every decode worker reports done.
         self.write_cancelled: set[TransferId] = set()
+        # WRITE consumer (write_fence): fences to apply, and fence ids whose
+        # prefill ranks all acked their abort (unfence).
+        self.write_fences: list[WriteFenceOrder] = []
+        self.write_unfences: set[str] = set()
 
     def __repr__(self):
         return (

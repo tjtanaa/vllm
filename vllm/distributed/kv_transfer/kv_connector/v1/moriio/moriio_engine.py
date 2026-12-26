@@ -35,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     TransferBatchState,
     TransferError,
     TransferId,
+    WriterManifest,
     WriteTask,
     WriteTransferState,
     fold_local_rank,
@@ -86,6 +87,29 @@ _MAX_TERMINAL_TRANSFER_IDS = 4096
 # most), and ids a consumer keeps between two steps.
 _MAX_HEARTBEAT_IDS_PER_MESSAGE = 1024
 _MAX_PENDING_HEARTBEATS = 65536
+# Fence aborts a prefill rank already handled; a repeat is acked again but
+# does not reset the connections built since.
+_MAX_HANDLED_FENCES = 4096
+
+
+def _session_alive(session: Any) -> bool:
+    # MoRI builds before IOEngineSession.alive() cannot tell.
+    alive = getattr(session, "alive", None)
+    return alive is None or bool(alive())
+
+
+class _FenceAbort:
+    """write_fence: a decode fenced this prefill and freed the blocks of
+    transfer_ids. Queued behind the write tasks, so it runs on the write
+    thread once no post for those transfers is in progress."""
+
+    __slots__ = ("fence_id", "transfer_ids", "consumer_keys", "reply")
+
+    def __init__(self, fence_id, transfer_ids, consumer_keys, reply):
+        self.fence_id = fence_id
+        self.transfer_ids = transfer_ids
+        self.consumer_keys = consumer_keys
+        self.reply = reply
 
 
 def _heartbeat_offer(data: dict) -> tuple[int, float] | None:
@@ -146,6 +170,7 @@ class MoRIIOWriter:
         self._unconnected: set[TransferId] = set()
         self._transfer_states: dict[TransferId, WriteTransferState] = {}
         self._defer_timeout = worker.moriio_config.defer_timeout
+        self._handled_fences: OrderedDict[str, None] = OrderedDict()
 
     @property
     def worker(self) -> "MoRIIOConnectorWorker":
@@ -336,6 +361,9 @@ class MoRIIOWriter:
             except Empty:
                 continue
 
+            if isinstance(task, _FenceAbort):
+                self._run_fence_abort(task)
+                continue
             if task.transfer_state is not None and task.transfer_state.cancelled:
                 continue
             if self._is_transfer_terminal(task.transfer_id):
@@ -487,6 +515,74 @@ class MoRIIOWriter:
             self._unconnected.discard(transfer_id)
         return "never"
 
+    def submit_fence_abort(
+        self,
+        fence_id: str,
+        transfer_ids: list[TransferId],
+        consumer_keys: list[str],
+        reply: tuple[str, int],
+    ) -> None:
+        """A decode fenced this rank and freed the blocks of transfer_ids.
+
+        Cancel them now, so no queued task of theirs posts, and release their
+        source blocks. The reset and the ack run on the write thread, after
+        any post in progress returned: nothing of theirs is posted after the
+        ack, which is what lets the decode unfence.
+        """
+        wrapper = self.worker.moriio_wrapper
+        for transfer_id in transfer_ids:
+            with self._write_state_lock:
+                state = self._transfer_states.pop(transfer_id, None)
+                if state is not None:
+                    state.cancelled = True
+                with wrapper.lock:
+                    info = wrapper.done_remote_allocate_req_dict.pop(transfer_id, None)
+                    if not wrapper._is_transfer_terminal_locked(transfer_id):
+                        wrapper._mark_transfer_terminal_locked(transfer_id)
+                        if info is not None or state is not None:
+                            wrapper.done_req_ids.append(MoRIIOTransferAck(transfer_id))
+                self._scheduled_writes.pop(transfer_id, None)
+                self._scheduled_layers.pop(transfer_id, None)
+                self._sealed_writes.pop(transfer_id, None)
+                self._unconnected.discard(transfer_id)
+        self.ensure_worker_started()
+        self._write_task_q.put(
+            _FenceAbort(fence_id, transfer_ids, consumer_keys, reply)
+        )
+
+    def _run_fence_abort(self, abort: _FenceAbort) -> None:
+        """Reset this rank's connections to the decode, then ack. No ack if
+        the reset raised: the decode re-sends the abort and stays fenced."""
+        if abort.fence_id not in self._handled_fences:
+            engine = self.worker.moriio_engine
+            if engine is not None and hasattr(engine, "fence_remote_engine"):
+                try:
+                    for key in abort.consumer_keys:
+                        engine.fence_remote_engine(key)
+                        engine.unfence_remote_engine(key)
+                except Exception:
+                    logger.exception("Fence abort %s: reset failed", abort.fence_id)
+                    return
+            self._handled_fences[abort.fence_id] = None
+            while len(self._handled_fences) > _MAX_HANDLED_FENCES:
+                self._handled_fences.popitem(last=False)
+        wrapper = self.worker.moriio_wrapper
+        pp_rank, tp_rank, writers = wrapper.writer_rank
+        try:
+            wrapper.send_notify(
+                abort.fence_id,
+                abort.reply[0],
+                abort.reply[1],
+                message_type="fence_ack",
+                message_fields={
+                    "sender": [pp_rank, tp_rank],
+                    "num_writers": writers,
+                    "boot": wrapper.boot_id,
+                },
+            )
+        except Exception:
+            logger.exception("Fence abort %s: ack failed", abort.fence_id)
+
     def _mark_request_done(self, transfer_id: str) -> None:
         """Release a failed transfer's source blocks exactly once.
 
@@ -627,6 +723,15 @@ class MoRIIOWriter:
             sessions, remote_moriio_meta = self.worker._get_built_session(
                 target_engine_id
             )
+            if not all(_session_alive(s) for s in sessions):
+                # The decode fenced this rank or the connection failed: a
+                # dead session only fails, so open new ones.
+                logger.warning(
+                    "MoRI-IO session to %s is down; rebuilding it", target_engine_id
+                )
+                sessions, remote_moriio_meta = self.worker._get_built_session(
+                    target_engine_id, rebuild=True
+                )
             if is_mamba:
                 plans = self._prepare_mamba_transfer_plans(
                     task, request_info, target, remote_moriio_meta, target_engine_id
@@ -1098,6 +1203,15 @@ class MoRIIOWrapper:
         # WRITE producer: answers a decode's cancel (MoRIIOWriter).
         self.cancel_handler: Callable[[TransferId], str] | None = None
         self.writer_rank: tuple[int, int, int] = (0, 0, 1)  # pp, tp, writers
+        # write_fence. P: handles a decode's fence abort (MoRIIOWriter), and
+        # this process's boot id. D: writer manifests from heartbeats, and the
+        # prefill ranks' acks: (fence_id, sender, writers, boot).
+        self.fence_abort_handler: (
+            Callable[[str, list[TransferId], list[str], tuple[str, int]], None] | None
+        ) = None
+        self.boot_id = ""
+        self.writer_manifests: dict[TransferId, WriterManifest] = {}
+        self.fence_acks: list[tuple[str, tuple[int, int], int, str]] = []
         # Writers that reported, per transfer whose writers are not all in, and
         # whether one of them failed.
         self._write_done_senders: dict[TransferId, tuple[set[Any], bool]] = {}
@@ -1440,6 +1554,10 @@ class MoRIIOWrapper:
             self._handle_cancel_message(data)
         elif message_type == "cancel_vote":
             self._handle_cancel_vote_message(data)
+        elif message_type == "fence_abort":
+            self._handle_fence_abort_message(data)
+        elif message_type == "fence_ack":
+            self._handle_fence_ack_message(data)
         else:
             raise MoRIIOError(f"Unhandled structured message type: {message_type}")
 
@@ -1521,12 +1639,15 @@ class MoRIIOWrapper:
         transfer_ids = data.get("transfer_ids")
         if get_role() == ROLE.PRODUCER or not isinstance(transfer_ids, list):
             return
+        manifest = WriterManifest.parse(data.get("writers"))
         with self.lock:
             for transfer_id in transfer_ids[:_MAX_HEARTBEAT_IDS_PER_MESSAGE]:
                 if len(self.heartbeat_transfer_ids) >= _MAX_PENDING_HEARTBEATS:
                     break
                 if isinstance(transfer_id, str):
                     self.heartbeat_transfer_ids.add(transfer_id)
+                    if manifest is not None:
+                        self.writer_manifests[transfer_id] = manifest
 
     def pop_heartbeat_offers(self) -> list[tuple[TransferId, int, tuple[int, float]]]:
         with self.lock:
@@ -1583,6 +1704,53 @@ class MoRIIOWrapper:
                 self.cancel_votes.append(
                     (transfer_id, (sender[0], sender[1]), writers, answer)
                 )
+
+    def _handle_fence_abort_message(self, data: dict) -> None:
+        fence_id, transfer_ids = data.get("fence_id"), data.get("transfer_ids")
+        keys, host, port = (
+            data.get(k) for k in ("consumer_keys", "reply_host", "reply_port")
+        )
+        handler = self.fence_abort_handler
+        if (
+            handler is None
+            or not isinstance(fence_id, str)
+            or not isinstance(transfer_ids, list)
+            or not all(isinstance(t, str) for t in transfer_ids)
+            or not isinstance(keys, list)
+            or not all(isinstance(k, str) for k in keys)
+            or not isinstance(host, str)
+            or not isinstance(port, int)
+        ):
+            return
+        handler(fence_id, transfer_ids, keys, (host, port))
+
+    def _handle_fence_ack_message(self, data: dict) -> None:
+        fence_id, sender = data.get("transfer_id"), data.get("sender")
+        writers, boot = data.get("num_writers"), data.get("boot")
+        if (
+            get_role() == ROLE.PRODUCER
+            or not isinstance(fence_id, str)
+            or not (isinstance(sender, list) and len(sender) == 2)
+            or not all(isinstance(r, int) for r in sender)
+            or not isinstance(writers, int)
+            or not isinstance(boot, str)
+        ):
+            return
+        with self.lock:
+            if len(self.fence_acks) < _MAX_PENDING_HEARTBEATS:
+                self.fence_acks.append(
+                    (fence_id, (sender[0], sender[1]), writers, boot)
+                )
+
+    def pop_fence_state(
+        self,
+    ) -> tuple[
+        dict[TransferId, WriterManifest], list[tuple[str, tuple[int, int], int, str]]
+    ]:
+        with self.lock:
+            manifests, self.writer_manifests = self.writer_manifests, {}
+            acks, self.fence_acks = self.fence_acks, []
+        return manifests, acks
 
     def pop_cancel_votes(self) -> list[tuple[TransferId, tuple[int, int], int, str]]:
         with self.lock:

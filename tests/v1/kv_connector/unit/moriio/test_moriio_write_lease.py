@@ -499,6 +499,13 @@ def test_prefill_worker_sends_batched_heartbeats(monkeypatch, role):
     worker._write_heartbeat_offers = OrderedDict()
     worker._write_heartbeat_due = {}
     worker._write_heartbeat_socks = {}
+    # The prefill's writer manifest rides on every heartbeat (write_fence).
+    worker.moriio_config = moriio_common.MoRIIOConfig.__new__(
+        moriio_common.MoRIIOConfig
+    )
+    worker.moriio_config.local_ip, worker.moriio_config.handshake_port = "p", 1
+    worker.dp_rank, worker.world_size, worker.pp_size = 0, 2, 1
+    worker._incarnation = "boot"
 
     def alloc(transfer_id, offer=True):
         fields = {"heartbeat_port": port, "kv_lease_duration": LEASE_S}
@@ -515,6 +522,9 @@ def test_prefill_worker_sends_batched_heartbeats(monkeypatch, role):
         received = []
         while decode.poll(500):
             msg = msgpack.loads(decode.recv_multipart()[1])
+            assert moriio_common.WriterManifest.parse(msg["writers"]).key(1, 0) == (
+                "producer:p:1:tp1:dp0:iboot"
+            )
             received.append(sorted(msg["transfer_ids"]))
         return received
 

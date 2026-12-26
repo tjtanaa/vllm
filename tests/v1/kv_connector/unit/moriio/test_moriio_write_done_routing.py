@@ -770,6 +770,8 @@ def test_write_failed_is_reported_as_failed_recving_on_owning_rank():
         _failed_sync_recving=set(),
         _written_transfer_ids=set(),
         _cancelled_write_recvs=set(),
+        _write_fence=False,
+        _reported_write_recvs=frozenset(),
         get_finished=lambda: (set(), set()),
     )
 
