@@ -320,6 +320,17 @@ def test_refuses_a_forward_that_decode_does_not_run(client, worker):
     assert worker.model() == 0
 
 
+def test_host_coverage_accepts_code_that_only_runs_in_a_graph(client, worker):
+    """After the capture a decode batch replays its graph: no Python runs."""
+    dummy_run, captured = worker.model_runner._dummy_run, []
+    worker.recapture_cuda_graphs = lambda: captured.append(True)
+    worker.model_runner._dummy_run = lambda *args, uniform_decode=False, **kwargs: (
+        None if uniform_decode and captured else dummy_run()
+    )
+    client.put(("forward", "layers.*", ONE), coverage="host")
+    assert worker.model() == 2
+
+
 def test_a_new_source_does_not_keep_the_previous_code(client, worker, modules):
     lib, user = modules
     lib.other = lambda x: lib.function(x)

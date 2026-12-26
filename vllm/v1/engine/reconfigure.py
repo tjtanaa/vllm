@@ -203,10 +203,11 @@ async def reconfigure(client: AsyncLLM, request: ReconfigureRequest) -> dict[str
                 cores = await timed("report_engine")
             if workers:
                 await timed("swap")
-                await timed("verify")
+                eager = await timed("verify")
                 await timed("recapture")
                 acks = await timed("verify")
-                _check_ran(acks)
+                # Host counts do not see a captured graph replay.
+                _check_ran(acks if request.coverage == "device" else eager)
         except Exception as e:
             await _rollback(client, e, core, workers)
             raise
