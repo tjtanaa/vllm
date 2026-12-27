@@ -370,6 +370,10 @@ class ModelConfig:
     enable_sleep_mode: bool = False
     """Enable sleep mode for the engine (only cuda and
     hip platforms are supported)."""
+    enable_reconfigure: bool = False
+    """Let `PUT /v1/admin/engine` replace model and kernel code in the running
+    engine. Experimental, needs `VLLM_SERVER_DEV_MODE=1`. Whoever can reach the
+    server can then run any code in it."""
     sleep_preserve_parameter_names: list[str] = field(default_factory=list)
     """Parameter-name globs to preserve across level-2 sleep.
     Use target globs for frozen Engram table weights and scales omitted by the
@@ -505,6 +509,7 @@ class ModelConfig:
             "skip_mm_profiling",
             "mm_ipc_gpu_memory_gb",
             "checkpoint_prepare_on_startup",
+            "enable_reconfigure",
         }
 
         from vllm.config.utils import get_hash_factors, hash_factors
