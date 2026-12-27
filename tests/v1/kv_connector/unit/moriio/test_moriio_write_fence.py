@@ -352,7 +352,7 @@ def test_prefill_aborts_resets_then_acks_with_its_incarnation():
 
 
 def test_xgmi_abort_acks_without_fencing_the_decode():
-    """xGMI has no connection to reset: a fence of the decode never turns ok,
+    """XGMI has no connection to reset: a fence of the decode never turns ok,
     so asking for one would keep this rank fenced forever."""
     h = _setup_writer()
     engine = _Engine()

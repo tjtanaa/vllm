@@ -586,10 +586,10 @@ class MoRIIOWriter:
                 )
                 return
             # xGMI has no connection to reset, and fencing a decode that wrote
-            # nothing here never turns ok. The wait below ends its copies.
-            reset_keys = (
-                () if self.worker.moriio_config.backend == "xgmi" else abort.consumer_keys
-            )
+            # nothing here never turns ok. A copy may outlive this ack; the
+            # decode frees blocks only once its own fence of this rank is ok.
+            is_xgmi = self.worker.moriio_config.backend == "xgmi"
+            reset_keys = () if is_xgmi else abort.consumer_keys
             try:
                 for key in reset_keys:
                     result = engine.fence_remote_engine(key)
