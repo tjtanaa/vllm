@@ -595,6 +595,55 @@ def test_mla_v_up_proj_follows_tuned_aiter_triton_bf16_bmm(
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="AITER is ROCm-only")
+@pytest.mark.parametrize("num_heads", [12, 96])
+@pytest.mark.parametrize("num_tokens", [1, 300, 2048])
+def test_aiter_fp4_bmm_query_is_concatenated_in_place(
+    monkeypatch, num_heads, num_tokens
+):
+    """The MXFP4 W_UK bmm writes into the (B, N, L + R) query and leaves the
+    bytes of a separate bmm and concat."""
+    from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
+    from vllm.platforms.rocm import on_gfx950
+
+    if not (is_aiter_found_and_supported() and on_gfx950()):
+        pytest.skip("the AITER MXFP4 bmm needs gfx950")
+    dims = _KIMI_TP8_MLA_DIMS
+    nope, rope, lora = (
+        dims["qk_nope_head_dim"],
+        dims["qk_rope_head_dim"],
+        dims["kv_lora_rank"],
+    )
+    set_random_seed(0)
+    kv_b_weight = 0.05 * torch.randn(
+        num_heads * 2 * nope, lora, dtype=torch.bfloat16, device="cuda"
+    )
+    layer = _bare_mla_layer(monkeypatch, kv_b_weight, num_heads, nope, nope)
+    layer.act_dtype = torch.bfloat16
+    layer.is_aiter_triton_fp4_bmm_enabled = True
+    layer.qk_rope_head_dim = rope
+    layer.q_pad_num_heads = None
+    layer.kv_cache_dtype = "auto"
+    layer.impl.dcp_world_size = 1
+    layer.impl.supports_quant_query_input = False
+    with torch.no_grad():
+        layer.process_weights_after_loading()
+
+    q = torch.randn(
+        num_tokens, num_heads, nope + rope, dtype=torch.bfloat16, device="cuda"
+    )
+    q_nope, q_pe = q.split([nope, rope], dim=-1)
+    ql_nope = rocm_aiter_ops.batched_gemm_a16wfp4(
+        q_nope.transpose(0, 1),
+        layer.W_K,
+        layer.W_K_scale,
+        transpose_bm=True,
+        prequant=True,
+    )
+    out = layer._prepare_mqa_query(q, qrep_decode=False)
+    assert torch.equal(out, torch.cat((ql_nope, q_pe), dim=-1))
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="AITER is ROCm-only")
 @pytest.mark.parametrize("num_tokens", [1, 64, 300])
 @pytest.mark.parametrize("q_scale", [1.0, 0.37])
 def test_aiter_fused_decode_query_matches_unfused_ops(num_tokens, q_scale):

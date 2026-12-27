@@ -1568,14 +1568,21 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mqa_q_nope, self.W_UK_T, mqa_q_pe, self._q_scale, fused_q_heads
             )
         elif self.is_aiter_triton_fp4_bmm_enabled:
-            mqa_ql_nope = rocm_aiter_ops.batched_gemm_a16wfp4(
+            # Concatenate in place, as in the torch.bmm branch below.
+            N, B, _ = mqa_q_nope.shape
+            L, R = self.kv_lora_rank, mqa_q_pe.shape[-1]
+            mqa_q_cat = mqa_q_nope.new_empty((B, N, L + R))
+            rocm_aiter_ops.batched_gemm_a16wfp4(
                 mqa_q_nope,
                 self.W_K,
                 self.W_K_scale,
+                Y=mqa_q_cat[..., :L],
                 transpose_bm=True,
                 prequant=True,
                 y_scale=self._q_scale if fp8_attention else None,
             )
+            mqa_q_cat[..., L:].copy_(mqa_q_pe)
+            mqa_ql_nope, mqa_q_pe = mqa_q_cat, mqa_q_pe[..., :0]
         elif self.is_aiter_triton_fp8_bmm_enabled:
             # Multiply+Transpose (N, B, P)x(N, P, L)->(N, B, L)->(B, N, L)
             mqa_ql_nope = rocm_aiter_ops.triton_fp8_bmm(
@@ -1646,6 +1653,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mqa_q = self._decode_concat_quant_fp8_op(
                     mqa_ql_nope, mqa_q_pe, self._q_scale
                 )
+            elif self.is_aiter_triton_fp4_bmm_enabled:
+                mqa_q = mqa_ql_nope
             else:
                 mqa_q = (mqa_ql_nope, mqa_q_pe)
         if not gather_query:
