@@ -12,7 +12,10 @@ from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.attention.backends.mla.indexer import build_prefill_chunk_metadata
+from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerMetadataBuilder,
+    build_prefill_chunk_metadata,
+)
 from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_filter_and_convert_dcp_index,
 )
@@ -378,6 +381,57 @@ def test_get_dcp_local_seq_lens_must_run_after_decode_expansion():
     torch.testing.assert_close(
         localized_after_expansion, torch.tensor([4, 4, 5], dtype=torch.int32)
     )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@pytest.mark.parametrize("interleave", [1, 64])
+@pytest.mark.parametrize("decode_len", [2, 5, 8])
+@pytest.mark.parametrize("num_reqs", [1, 3, 60])
+def test_decode_seq_len_kernels_match_torch(num_reqs, decode_len, interleave):
+    """The kernels leave the same buffers as the torch ops CPU tensors take,
+    negative padding rows included."""
+    builder = DeepseekV32IndexerMetadataBuilder
+    num_rows = num_reqs * decode_len
+    seq_lens = torch.randint(decode_len, 60_000, (num_reqs,), dtype=torch.int32)
+    seq_lens[-1] = 0  # a padding request
+
+    def run(device: str, rank: int) -> list[torch.Tensor]:
+        state = SimpleNamespace(
+            use_adaptive_verification=False,
+            dcp_world_size=8,
+            dcp_rank=rank,
+            dcp_rank_tensor=torch.tensor(rank, dtype=torch.int32, device=device),
+            cp_kv_cache_interleave_size=interleave,
+            decode_seq_lens_buffer=torch.full((512,), 7, dtype=torch.int32),
+            global_decode_seq_lens_buffer=torch.full((512,), 7, dtype=torch.int32),
+            arange_buffer=torch.arange(512, dtype=torch.int32),
+        )
+        for name in ("decode_seq_lens", "global_decode_seq_lens", "arange"):
+            buffer = getattr(state, f"{name}_buffer")
+            setattr(state, f"{name}_buffer", buffer.to(device))
+        lens = seq_lens.to(device)
+        decode_lens = torch.full((num_reqs,), decode_len, dtype=torch.int32)
+        rows = builder._prepare_global_decode_seq_lens(
+            state,
+            global_seq_lens=lens,
+            decode_lens=decode_lens.to(device),
+            decode_lens_cpu=decode_lens,
+            query_start_loc=torch.arange(num_reqs, dtype=torch.int32, device=device)
+            * decode_len,
+            num_decode_tokens=num_rows,
+            use_native=False,
+            max_decode_len=decode_len,
+        )
+        in_place = builder._dcp_localize_decode_seq_lens(
+            state, rows.clone(), num_rows, True
+        )
+        builder._dcp_localize_decode_seq_lens(state, lens, num_reqs, False)
+        buffers = (state.global_decode_seq_lens_buffer, state.decode_seq_lens_buffer)
+        return [t.cpu() for t in (rows, in_place, lens, *buffers)]
+
+    for rank in range(8):
+        for actual, expected in zip(run("cuda", rank), run("cpu", rank), strict=True):
+            assert torch.equal(actual, expected)
 
 
 @pytest.mark.parametrize("interleave", [1, 2])

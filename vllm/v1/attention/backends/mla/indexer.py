@@ -785,6 +785,38 @@ def _kpool_tail_slot_mapping_kernel(
         tl.store(out_ptr + offs, tl.load(slot_mapping_ptr + offs, mask=mask), mask=mask)
 
 
+@triton.jit(do_not_specialize=["num_rows", "decode_len"])
+def _uniform_global_seq_lens_kernel(
+    seq_lens_ptr, out_ptr, num_rows, decode_len, BLOCK: tl.constexpr
+):
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = row < num_rows
+    seq_len = tl.load(seq_lens_ptr + row // decode_len, mask=mask, other=0)
+    tl.store(out_ptr + row, seq_len - decode_len + row % decode_len + 1, mask=mask)
+
+
+@triton.jit(do_not_specialize=["num_rows", "rank"])
+def _dcp_local_seq_lens_kernel(
+    seq_lens_ptr,
+    out_ptr,
+    num_rows,
+    rank,
+    DCP_SIZE: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """One rank of `get_dcp_local_seq_lens`; the input may be the output."""
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = row < num_rows
+    seq_len = tl.load(seq_lens_ptr + row, mask=mask, other=0)
+    # Padding rows are negative: round down as torch does, not towards zero.
+    span = DCP_SIZE * INTERLEAVE
+    base = tl.where(seq_len < 0, seq_len - span + 1, seq_len) // span * INTERLEAVE
+    rest = seq_len - base * DCP_SIZE - rank * INTERLEAVE
+    rest = tl.minimum(tl.maximum(rest, 0), INTERLEAVE)
+    tl.store(out_ptr + row, base + rest, mask=mask)
+
+
 def compute_kpool_tail_slot_mapping(
     slot_mapping: torch.Tensor,
     block_table: torch.Tensor,
@@ -1223,18 +1255,37 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         num_decodes: int,
         seq_lens_is_buffer_view: bool,
     ) -> torch.Tensor:
-        local_seq_lens = get_dcp_local_seq_lens(
-            seq_lens,
-            self.dcp_world_size,
-            self.dcp_rank_tensor,
-            self.cp_kv_cache_interleave_size,
+        out = (
+            seq_lens
+            if seq_lens_is_buffer_view
+            else self.decode_seq_lens_buffer[:num_decodes]
         )
-        if seq_lens_is_buffer_view:
-            seq_lens.copy_(local_seq_lens)
-            return seq_lens
-
-        out = self.decode_seq_lens_buffer[:num_decodes]
-        out.copy_(local_seq_lens)
+        num_rows = seq_lens.numel()
+        if (
+            seq_lens.is_cuda
+            and seq_lens.dtype == torch.int32
+            and seq_lens.is_contiguous()
+            and out.shape == seq_lens.shape
+            and num_rows > 0
+        ):
+            _dcp_local_seq_lens_kernel[(triton.cdiv(num_rows, 128),)](
+                seq_lens,
+                out,
+                num_rows,
+                self.dcp_rank,
+                DCP_SIZE=self.dcp_world_size,
+                INTERLEAVE=self.cp_kv_cache_interleave_size,
+                BLOCK=128,
+            )
+            return out
+        out.copy_(
+            get_dcp_local_seq_lens(
+                seq_lens,
+                self.dcp_world_size,
+                self.dcp_rank_tensor,
+                self.cp_kv_cache_interleave_size,
+            )
+        )
         return out
 
     def should_build_custom_decode_rows(
@@ -1391,6 +1442,21 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             return None
         if use_native or max_decode_len <= 1:
             return global_seq_lens
+
+        if (
+            global_seq_lens.is_cuda
+            and global_seq_lens.dtype == torch.int32
+            and global_seq_lens.is_contiguous()
+            and not self.use_adaptive_verification
+            and int(decode_lens_cpu.min()) == max_decode_len
+            and decode_lens_cpu.numel() * max_decode_len == num_decode_tokens
+        ):
+            # Uniform decode lengths with no cudagraph token padding.
+            out = self.global_decode_seq_lens_buffer[:num_decode_tokens]
+            _uniform_global_seq_lens_kernel[(triton.cdiv(num_decode_tokens, 128),)](
+                global_seq_lens, out, num_decode_tokens, max_decode_len, BLOCK=128
+            )
+            return out
 
         actual_expanded = int(decode_lens_cpu.sum().item())
         if actual_expanded > 0:
