@@ -1,0 +1,295 @@
+{
+  "prefill_8k": [
+    {
+      "kind": "python",
+      "target": "vllm._aiter_ops:rocm_aiter_ops.batched_gemm_a16wfp4",
+      "file": "prefill/batched_gemm_a16wfp4.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.ops.attn_res:attn_res",
+      "file": "prefill/attn_res.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.linear:KimiMLP.forward",
+      "file": "prefill/kimi_mlp_forward.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.model_executor.layers.mla:MultiHeadLatentAttentionWrapper.forward",
+      "file": "prefill/multi_head_latent_attention_wrapper_forward.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.linear:KimiMoE.forward",
+      "file": "prefill/kimi_mo_e_forward.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.model_executor.layers.attention.mla_attention:MLAAttention._prepare_mqa_query",
+      "file": "prefill/prepare_mqa_query.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.linear:KimiLinearModel.forward",
+      "file": "prefill/kimi_linear_model_forward.py"
+    },
+    {
+      "kind": "python",
+      "target": "aiter.ops.flydsl.mxfp4_gemm1_kernels:_get_compiled_mxfp4_gemm1_port",
+      "file": "prefill/get_compiled_mxfp4_gemm1_port.py"
+    },
+    {
+      "kind": "python",
+      "target": "aiter.ops.flydsl.kernels.mxmoe_dispatcher:mxfp4_moe_gemm2",
+      "file": "prefill/mxfp4_moe_gemm2.py"
+    },
+    {
+      "kind": "python",
+      "target": "aiter.ops.flydsl.moe_kernels:_run_moe_reduction",
+      "file": "prefill/run_moe_reduction.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.kda:KimiK3DeltaAttention.forward",
+      "file": "prefill/kimi_k3delta_attention_forward.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm._aiter_ops:rocm_aiter_ops.triton_sparse_mla_fwd",
+      "file": "prefill/triton_sparse_mla_fwd.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.v1.worker.gpu.model_runner:GPUModelRunner.execute_model",
+      "file": "prefill/execute_model.py"
+    },
+    {
+      "kind": "python",
+      "target": "aiter.ops.gemm_op_a8w8:_gemm_a8w8_bpreshuffle_into",
+      "file": "prefill/gemm_a8w8_bpreshuffle_into.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.model_executor.kernels.linear.fp8.pytorch:RowWiseTorchFp8LinearKernel.apply_scaled_mm",
+      "file": "prefill/apply_scaled_mm.py"
+    }
+  ],
+  "prefill_16k": [
+    {
+      "kind": "engine",
+      "target": "vllm.v1.kv_cache_interface:is_mamba_prefill_checkpoint_valid",
+      "file": "prefill/is_mamba_prefill_checkpoint_valid.py"
+    },
+    {
+      "kind": "engine",
+      "target": "vllm.v1.core.sched.scheduler:Scheduler._mamba_block_aligned_split",
+      "file": "prefill/mamba_block_aligned_split.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm._aiter_ops:rocm_aiter_ops.batched_gemm_a16wfp4",
+      "file": "prefill/batched_gemm_a16wfp4.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.ops.attn_res:attn_res",
+      "file": "prefill/attn_res.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.linear:KimiMLP.forward",
+      "file": "prefill/kimi_mlp_forward.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.model_executor.layers.mla:MultiHeadLatentAttentionWrapper.forward",
+      "file": "prefill/multi_head_latent_attention_wrapper_forward.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.linear:KimiMoE.forward",
+      "file": "prefill/kimi_mo_e_forward.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.model_executor.layers.attention.mla_attention:MLAAttention._prepare_mqa_query",
+      "file": "prefill/prepare_mqa_query.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.linear:KimiLinearModel.forward",
+      "file": "prefill/kimi_linear_model_forward.py"
+    },
+    {
+      "kind": "python",
+      "target": "aiter.ops.flydsl.mxfp4_gemm1_kernels:_get_compiled_mxfp4_gemm1_port",
+      "file": "prefill/get_compiled_mxfp4_gemm1_port.py"
+    },
+    {
+      "kind": "python",
+      "target": "aiter.ops.flydsl.kernels.mxmoe_dispatcher:mxfp4_moe_gemm2",
+      "file": "prefill/mxfp4_moe_gemm2.py"
+    },
+    {
+      "kind": "python",
+      "target": "aiter.ops.flydsl.moe_kernels:_run_moe_reduction",
+      "file": "prefill/run_moe_reduction.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.kda:KimiK3DeltaAttention.forward",
+      "file": "prefill/kimi_k3delta_attention_forward.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm._aiter_ops:rocm_aiter_ops.triton_sparse_mla_fwd",
+      "file": "prefill/triton_sparse_mla_fwd.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.v1.worker.gpu.model_runner:GPUModelRunner.execute_model",
+      "file": "prefill/execute_model.py"
+    },
+    {
+      "kind": "python",
+      "target": "aiter.ops.gemm_op_a8w8:_gemm_a8w8_bpreshuffle_into",
+      "file": "prefill/gemm_a8w8_bpreshuffle_into.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.model_executor.kernels.linear.fp8.pytorch:RowWiseTorchFp8LinearKernel.apply_scaled_mm",
+      "file": "prefill/apply_scaled_mm.py"
+    }
+  ],
+  "decode": [
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.specialized_decode.hooks:SpecializedDecodeMixin.plan_specialized_decode",
+      "file": "decode/mono_on.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.linear:KimiMoE.forward",
+      "file": "decode/p_moe_dec2.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.v1.worker.gpu.spec_decode.dspark.speculator:DSparkSpeculator._sample_markov_chain",
+      "file": "decode/draft_markov.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.model_executor.models.qwen3_dflash:DFlashQwen3Attention.forward",
+      "file": "decode/draft_kv.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.model_executor.models.qwen3_dflash:DFlashQwen3Model.precompute_and_store_context_kv",
+      "file": "decode/draft_kv.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.v1.attention.ops.triton_unified_attention:unified_attention",
+      "file": "decode/draft_window.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.v1.worker.gpu.model_states.mamba_hybrid:MambaHybridModelState.prepare_attn",
+      "file": "decode/prep.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.v1.attention.backends.mla.indexer:DeepseekV32IndexerMetadataBuilder._dcp_localize_decode_seq_lens",
+      "file": "decode/prep.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.v1.attention.backends.mla.indexer:DeepseekV32IndexerMetadataBuilder._prepare_global_decode_seq_lens",
+      "file": "decode/prep.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.kda:KimiK3DeltaAttention.forward",
+      "file": "decode/kda_dec1.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.dsa:KimiK3DSAAttention.forward",
+      "file": "decode/dsa_dec.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.specialized_decode.runtime.layers:MlaOpsLayer.launch",
+      "file": "decode/dsa_dec.py"
+    }
+  ],
+  "decode_mono_k1": [
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.specialized_decode.hooks:SpecializedDecodeMixin.plan_specialized_decode",
+      "file": "decode/mono_on.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.linear:KimiMoE.forward",
+      "file": "decode/p_moe_dec2.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.specialized_decode.runtime.layers:WholeLayer.launch",
+      "file": "decode/mono_k1.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.v1.worker.gpu.spec_decode.dspark.speculator:DSparkSpeculator._sample_markov_chain",
+      "file": "decode/draft_markov.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.model_executor.models.qwen3_dflash:DFlashQwen3Attention.forward",
+      "file": "decode/draft_kv.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.model_executor.models.qwen3_dflash:DFlashQwen3Model.precompute_and_store_context_kv",
+      "file": "decode/draft_kv.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.v1.attention.ops.triton_unified_attention:unified_attention",
+      "file": "decode/draft_window.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.v1.worker.gpu.model_states.mamba_hybrid:MambaHybridModelState.prepare_attn",
+      "file": "decode/prep.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.v1.attention.backends.mla.indexer:DeepseekV32IndexerMetadataBuilder._dcp_localize_decode_seq_lens",
+      "file": "decode/prep.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.v1.attention.backends.mla.indexer:DeepseekV32IndexerMetadataBuilder._prepare_global_decode_seq_lens",
+      "file": "decode/prep.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.kda:KimiK3DeltaAttention.forward",
+      "file": "decode/kda_dec1.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.dsa:KimiK3DSAAttention.forward",
+      "file": "decode/dsa_dec.py"
+    },
+    {
+      "kind": "python",
+      "target": "vllm.models.kimi_k3.amd.specialized_decode.runtime.layers:MlaOpsLayer.launch",
+      "file": "decode/dsa_dec.py"
+    }
+  ]
+}
