@@ -351,6 +351,20 @@ def test_prefill_aborts_resets_then_acks_with_its_incarnation():
     assert len(engine.calls) == 2 and len(sent) == 2
 
 
+def test_xgmi_abort_acks_without_fencing_the_decode():
+    """xGMI has no connection to reset: a fence of the decode never turns ok,
+    so asking for one would keep this rank fenced forever."""
+    h = _setup_writer()
+    engine = _Engine()
+    h.worker.moriio_engine = engine
+    h.worker.moriio_config.backend = "xgmi"
+    sent = []
+    vars(h.wrapper).update(send_notify=lambda *a, **k: sent.append(k["message_type"]))
+    h.writer.submit_fence_abort("f1", ["transfer"], ["consumer:k"], ("d", 1))
+    h.writer._run_fence_abort(h.writer._write_task_q.get_nowait())
+    assert engine.calls == [] and sent == ["fence_ack"]
+
+
 def test_no_ack_if_the_reset_failed():
     h = _setup_writer()
 

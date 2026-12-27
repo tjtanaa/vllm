@@ -60,7 +60,7 @@ def _setup(*, mamba=False, empty=False):
         pp_rank=0,
         pp_size=1,
         moriio_wrapper=wrapper,
-        moriio_config=SimpleNamespace(defer_timeout=60),
+        moriio_config=SimpleNamespace(defer_timeout=60, backend="rdma"),
         is_producer=True,
         mode=MoRIIOMode.WRITE,
         _sends_write_heartbeats=False,
