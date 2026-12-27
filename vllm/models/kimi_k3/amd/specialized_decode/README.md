@@ -51,10 +51,9 @@ There are no other options. `decode_backend=auto` (the default) runs vLLM's deco
 TP8 on MI355X with all 256 CUs, ordinary decode at decode context parallel 1 or 8, or
 speculative decoding at decode context parallel 1 or 8, AITER
 (`VLLM_ROCM_USE_AITER=1`: K2's MoE is AITER's SiTU MXFP4 MoE), BF16 conv / FP32
-recurrent KDA states. For speculative decoding, `--max-num-seqs` is 1, 2, 4 or 8,
-with max_num_seqs x (num_speculative_tokens + 1) <= 16 (a full step is one
-launch). Speculative DCP1 runs M1c only: 3 or 7 speculative tokens,
-max_num_seqs 1 or 2. M1 assumes no KV cache interleave (it writes the slots
+recurrent KDA states. Steps of up to 16 rows run the kernels, wider ones run vLLM's
+decode, so any `--max-num-seqs` is served. The exception is speculative DCP1, which
+runs M1c only: 3 or 7 speculative tokens, max_num_seqs 1 or 2. M1 assumes no KV cache interleave (it writes the slots
 vLLM maps), but at DCP8 vLLM's AITER MLA backend serves DSpark at interleave 1
 only.
 

@@ -148,6 +148,9 @@ def on_mi355x(monkeypatch):
         (1, 1, (2,)),
         (8, 1, tuple(range(2, 17, 2))),
         (1, 15, (16,)),
+        # steps past MAX_ROWS have no kernels: they run vLLM's decode
+        (32, 4, (5, 10, 15)),
+        (256, 7, (8, 16)),
     ],
 )
 def test_widths_are_whole_requests_up_to_max_num_seqs(seqs, k, want):
@@ -423,6 +426,8 @@ def _step(dcp: int, seqs: int, k: int) -> SimpleNamespace:
     [
         *[(8, s, k) for s, k in [(1, 1), (1, 3), (1, 7), (1, 15), (2, 1), (2, 3)]],
         *[(8, s, k) for s, k in [(2, 7), (4, 1), (4, 3), (8, 1)]],
+        # wider steps than MAX_ROWS run vLLM's decode
+        *[(8, s, k) for s, k in [(3, 1), (16, 1), (4, 7), (32, 4), (256, 7)]],
         *[(1, s, k) for s, k in [(1, 3), (1, 7), (2, 3), (2, 7)]],
     ],
 )
@@ -433,12 +438,9 @@ def test_served_steps_are_accepted(on_mi355x, dcp, seqs, k):
 @pytest.mark.parametrize(
     "dcp, seqs, k, reason",
     [
-        (8, 3, 1, "max_num_seqs 3 at 1"),
-        (8, 16, 1, "max_num_seqs 16 at 1"),
-        (8, 4, 7, "max_num_seqs 4 at 7"),
-        (8, 8, 3, "max_num_seqs 8 at 3"),
-        (8, 256, 7, "max_num_seqs 256 at 7"),
-        (1, 2, 15, "max_num_seqs 2 at 15"),
+        (1, 3, 3, "DCP1 at 3 speculative tokens, max_num_seqs 3"),
+        (1, 4, 7, "DCP1 at 7 speculative tokens, max_num_seqs 4"),
+        (1, 2, 15, "DCP1 at 15 speculative tokens, max_num_seqs 2"),
         # 3 requests at qlen 4 (12 rows): M1c's 80 splits do not share out
         (1, 4, 3, "DCP1 runs M1c only"),
         # no M1c at qlen 2 / 16 (AITER's asm decode is not served at DCP1)

@@ -26,7 +26,8 @@ DCP_SIZES = (1, DCP)  # M1's builds: the whole KV a rank, or DCP over the TP gro
 MAX_TOKENS = 64
 # a served step's rows: at 32 and 64 rows the kernels lose to vLLM's decode
 MAX_ROWS = 16
-# the served max_num_seqs: a full step of each is one of the widths (MAX_ROWS)
+# speculative DCP1's max_num_seqs: a full step of each is one of the widths
+# (MAX_ROWS)
 MAX_SEQS = (1, 2, 4, 8)
 # M1c's speculative qlens: speculative DCP1 runs only them
 M1C_QLENS = (4, 8)
@@ -46,8 +47,8 @@ class DecodeConfig:
     m1: bool = True
     # the DCP KV cache interleave (AITER's decode path, M1a's query pad)
     interleave: int = 1
-    # the most requests a step has (spec verify: ``step_reasons`` caps its rows;
-    # regular decode: unbounded, steps past MAX_ROWS run vLLM's decode)
+    # the most requests a step has (steps past MAX_ROWS run vLLM's decode;
+    # speculative DCP1 has none: ``step_reasons``)
     max_num_seqs: int = 1
 
     @property
@@ -56,8 +57,8 @@ class DecodeConfig:
         max_num_seqs requests. Every uniform spec-verify step is one of them
         (vLLM captures no uniform decode graph wider than max_num_seqs x q), so an
         eager step never pads; a FULL replay pads whole requests the way vLLM's
-        stock decode does. A regular-decode step wider than
-        min(max_num_seqs, MAX_ROWS) is none of them and runs vLLM's decode."""
+        stock decode does. A step wider than MAX_ROWS is none of them and runs
+        vLLM's decode."""
         rows = min(MAX_ROWS, self.max_num_seqs * self.q)
         return tuple(range(self.q, rows + 1, self.q))
 
@@ -255,23 +256,24 @@ def m1c_serves(q: int, seqs: int) -> bool:
 
 
 def step_reasons(vllm_config, check_m1c: bool = True) -> list[str]:
-    """The speculative step configurations served: a full step fits one launch,
-    and at DCP1 every step runs M1c (`check_m1c`: M1c's geometry needs the
-    kernels' modules, so only on a supported platform)."""
+    """The speculative step configurations served. DCP8 serves any max_num_seqs:
+    steps past MAX_ROWS run vLLM's decode. At DCP1 a full step fits one launch and
+    every step runs M1c (`check_m1c`: M1c's geometry needs the kernels' modules,
+    so only on a supported platform)."""
     spec = vllm_config.speculative_config
     assert spec is not None
+    if vllm_config.parallel_config.decode_context_parallel_size != 1:
+        return []
     q = spec.num_speculative_tokens + 1
     seqs = vllm_config.scheduler_config.max_num_seqs
     if seqs not in MAX_SEQS or seqs * q > MAX_ROWS:
         k = q - 1
         return [
             (
-                f"max_num_seqs {seqs} at {k} speculative tokens (max_num_seqs 1, 2, 4 "
-                f"or 8 with max_num_seqs x (k + 1) <= {MAX_ROWS})"
+                f"DCP1 at {k} speculative tokens, max_num_seqs {seqs} (max_num_seqs 1, "
+                f"2, 4 or 8 with max_num_seqs x (k + 1) <= {MAX_ROWS}; use DCP8)"
             )
         ]
-    if vllm_config.parallel_config.decode_context_parallel_size != 1:
-        return []
     m1 = m1_reasons(vllm_config)
     if m1:
         return ["DCP1 without M1 (" + "; ".join(m1) + ")"]

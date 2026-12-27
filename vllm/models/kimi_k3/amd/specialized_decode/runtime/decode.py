@@ -243,7 +243,7 @@ class SpecializedDecode:
         - pipeline-parallel stage inputs, and steps before a KV cache is bound
           (profiling, dummy runs);
         - PIECEWISE steps (captured without attention metadata);
-        - widths without kernels (more than max_num_seqs requests);
+        - widths without kernels (more than MAX_ROWS rows or max_num_seqs requests);
         - steps that are not pure, uniform regular-decode or spec-verify steps
           (`step_reason`).
 
