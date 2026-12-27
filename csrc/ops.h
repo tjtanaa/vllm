@@ -498,6 +498,14 @@ void fused_kda_chunk(
     std::optional<torch::stable::Tensor> has_initial_state);
 #endif
 
+#ifdef VLLM_ENABLE_SPARSE_MLA_PREFILL
+void kimi_sparse_mla_prefill(torch::stable::Tensor const& q,
+                             torch::stable::Tensor const& kv,
+                             torch::stable::Tensor const& indptr,
+                             torch::stable::Tensor const& indices,
+                             torch::stable::Tensor& out, double scale);
+#endif
+
 #ifdef VLLM_ENABLE_BEAM_KERNELS
 void beam_allreduce_norm(
     torch::stable::Tensor const& input, torch::stable::Tensor const& residual,

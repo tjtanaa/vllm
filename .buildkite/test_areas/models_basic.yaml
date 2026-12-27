@@ -413,6 +413,7 @@ steps:
       - vllm/models/kimi_k3/
       - vllm/model_executor/layers/mamba/gdn/kimi_gdn_linear_attn.py
       - vllm/model_executor/layers/mamba/ops/gather_initial_states.py
+      - csrc/kimi_k3/
       - tests/models/kimi_k3/
       - vllm/platforms/rocm.py
       commands:

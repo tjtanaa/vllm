@@ -4666,8 +4666,10 @@ class rocm_aiter_ops:
         replaces o with MXFP8 rows. dot_precision overrides the default
         selected from q's dtype.
 
-        With VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA, the calls the FlyDSL
-        kernel supports (bf16 q, fp8_ds_mla, no scales/sink/extra) run there.
+        Prefill of such rows with 96 heads runs on vLLM's own kernel
+        (kimi_sparse_mla_prefill). With VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA, the
+        calls the FlyDSL kernel supports (bf16 q, fp8_ds_mla, no
+        scales/sink/extra) run there.
         """
         assert (o is None) != (out_mxfp8 is None)
         fp8_q = q.dtype == FP8_DTYPE
@@ -4682,6 +4684,23 @@ class rocm_aiter_ops:
             and inv_rope_positions is None
             and inv_rope_cos_sin_cache is None
         )
+        if (
+            flydsl_eligible
+            and not (has_invalid or return_lse or fp8_q)
+            and dot_precision == "bf16"
+            and kv_scale is attn_sink is extra_kv_buffer is None
+        ):
+            from vllm.models.kimi_k3.amd.ops.sparse_mla_prefill import (
+                can_use_sparse_mla_prefill,
+                kimi_sparse_mla_prefill,
+            )
+
+            if can_use_sparse_mla_prefill(q, kv_buffer, o, kv_indptr, kv_indices):
+                kimi_sparse_mla_prefill(
+                    q, kv_buffer, o, kv_indptr, kv_indices, sm_scale
+                )
+                return None
+
         if flydsl_eligible:
             handled, lse = rocm_aiter_ops._flydsl_sparse_mla_fwd(
                 q,

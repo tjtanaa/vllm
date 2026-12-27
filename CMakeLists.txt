@@ -830,6 +830,10 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       list(APPEND VLLM_STABLE_EXT_DEFINES VLLM_ENABLE_FUSED_KDA_CHUNK=1)
       message(STATUS
         "Building fused KDA chunk for HIP archs: ${FUSED_KDA_CHUNK_HIP_ARCHS}")
+
+      # Needs the 160 KB LDS and the MFMA / FP8 conversions of gfx950.
+      list(APPEND VLLM_STABLE_EXT_SRC "csrc/kimi_k3/sparse_mla_prefill_rocm.cu")
+      list(APPEND VLLM_STABLE_EXT_DEFINES VLLM_ENABLE_SPARSE_MLA_PREFILL=1)
     endif()
 
     # Octave KV cache (store, decode, rotation, prefill): only built for the

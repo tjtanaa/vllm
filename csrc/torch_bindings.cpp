@@ -611,6 +611,13 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor? state_indices=None, Tensor? has_initial_state=None) -> ()");
 #endif
 
+#ifdef VLLM_ENABLE_SPARSE_MLA_PREFILL
+  ops.def(
+      "kimi_sparse_mla_prefill(Tensor q, Tensor kv, Tensor indptr, Tensor "
+      "indices, "
+      "Tensor! out, float scale) -> ()");
+#endif
+
 #ifdef VLLM_ENABLE_BEAM_KERNELS
   // Beam's MNNVL all-reduce fused with its norm-residual-norm boundary.
   ops.def(
@@ -979,6 +986,10 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
 #ifdef VLLM_ENABLE_FUSED_KDA_CHUNK
   ops.impl("fused_kda_prologue", TORCH_BOX(&fused_kda_prologue));
   ops.impl("fused_kda_chunk", TORCH_BOX(&fused_kda_chunk));
+#endif
+
+#ifdef VLLM_ENABLE_SPARSE_MLA_PREFILL
+  ops.impl("kimi_sparse_mla_prefill", TORCH_BOX(&kimi_sparse_mla_prefill));
 #endif
 
 #ifdef VLLM_ENABLE_BEAM_KERNELS
