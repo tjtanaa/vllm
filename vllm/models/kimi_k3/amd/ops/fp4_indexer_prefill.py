@@ -43,6 +43,8 @@ class FP4ChunkPlan:
 @dataclass
 class FP4PrefillMetadata(DeepseekV32IndexerPrefillMetadata):
     plans: list[FP4ChunkPlan] = field(default_factory=list)
+    # (own rows, per chunk: (row ids, chunk of these rows, its plan) or None)
+    own: tuple | None = None
 
 
 def _local_key_cu(chunk, world, interleave):
@@ -571,6 +573,28 @@ def prefill_shardq(q, weights, cache, out, shardq, weight_scale):
         )
 
 
+def _own_chunk(chunk, own_rows, out_width):
+    """The chunk's rows within `own_rows`, scored against all of its keys."""
+    lo, hi = chunk.token_start, chunk.token_end
+    ks, ke = chunk.global_cu_seqlen_ks, chunk.global_cu_seqlen_ke
+    if ks is None:
+        ks, ke = chunk.cu_seqlen_ks, chunk.cu_seqlen_ke
+    ids = [
+        torch.arange(max(a, lo), min(b, hi)) for a, b in own_rows if a < hi and b > lo
+    ]
+    if not ids:
+        return None
+    rows = torch.cat(ids).to(ks.device)
+    own = replace(
+        chunk,
+        token_start=0,
+        token_end=rows.numel(),
+        cu_seqlen_ks=ks.index_select(0, rows - lo),
+        cu_seqlen_ke=ke.index_select(0, rows - lo),
+    )
+    return rows, own, _prepare_chunk(own, 1, 0, 1, out_width)
+
+
 def prefill_chunks(
     q,
     weights,
@@ -581,8 +605,15 @@ def prefill_chunks(
     interleave,
     weight_scale,
     shared_workspace=False,
+    own_rows=None,
 ):
-    """Reuse each request set's keys and exchange all query chunks together."""
+    """Reuse each request set's keys and exchange all query chunks together.
+
+    With `own_rows` ([a, b) token ranges) only these rows of `out` are selected,
+    all on this rank, and nothing is exchanged."""
+    if own_rows is not None and (metadata.own is None or metadata.own[0] != own_rows):
+        parts = [_own_chunk(c, own_rows, out.shape[1]) for c in metadata.chunks]
+        metadata.own = (own_rows, parts)
     gathered_keys = None
     buffers = logits_buffer = None
     if shared_workspace and metadata.chunks:
@@ -591,7 +622,9 @@ def prefill_chunks(
         )
         buffers = (payload, scales)
     pending: list[tuple[int, int, torch.Tensor]] = []
-    for chunk, plan in zip(metadata.chunks, metadata.plans, strict=True):
+    for i, (chunk, plan) in enumerate(
+        zip(metadata.chunks, metadata.plans, strict=True)
+    ):
         cache_key = (chunk.block_table.data_ptr(), chunk.num_reqs, chunk.total_seq_lens)
         if gathered_keys is None or gathered_keys[0] != cache_key:
             # Release the previous request set's pages before staging the next.
@@ -600,6 +633,26 @@ def prefill_chunks(
                 cache_key,
                 stage_keys(cache, chunk, world, interleave, plan.all_cu, buffers),
             )
+        if own_rows is not None:
+            if metadata.own[1][i] is None:
+                continue
+            rows, own, own_plan = metadata.own[1][i]
+            selected = out.new_empty((rows.numel(), out.shape[1]))
+            prefill_indexer(
+                q.index_select(0, rows),
+                weights.index_select(0, rows),
+                cache,
+                out,
+                own,
+                1,
+                1,
+                weight_scale,
+                staged_keys=gathered_keys[1],
+                plan=own_plan,
+                output_slice=selected,
+            )
+            out.index_copy_(0, rows, selected)
+            continue
         prefill_indexer(
             q,
             weights,

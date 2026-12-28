@@ -125,6 +125,7 @@ def capture(layer, x: torch.Tensor, q_c: torch.Tensor):
         out=w["out"][: c["R"]],
         w=w,
         sp=c["sp"],
+        T=c["T"],
         rows=c["rows"],
         cr=c["cr"],
         sl=c["sl"],
@@ -171,21 +172,14 @@ def prefill_rows(t: int) -> int:
     return _rt["T"] - _rt["nd"] if taking() else t  # type: ignore[index]
 
 
-def enter(ml, q: torch.Tensor, md, q_rep, quant_key) -> torch.Tensor:
-    """Start of the attention op: build the step's queries, pick the path."""
-    global _rt
-    _rt = None
-    st = _stash.get(q.data_ptr())
-    if st is None:
-        return q
-    q = torch.empty(q.shape, dtype=q.dtype, device=q.device)
-    layer, w, impl = st["layer"], st["w"], ml.impl
+def _takes_kvgather(ml, md, q_rep=None) -> bool:
+    """Whether the step's prefill rows attend a gathered copy of their context."""
+    impl = ml.impl
     T, nd = int(md.num_actual_tokens), int(md.num_decode_tokens)
     sq = getattr(md, "shardq", None) if ml.use_shardq else None
     qrep = q_rep is not None and getattr(sq, "gathered_context", None) is None
-    fast = (
+    return (
         nd < T
-        and quant_key is None
         and md.num_prefills is not None
         and impl.dcp_world_size > 1
         and impl.is_sparse
@@ -197,6 +191,36 @@ def enter(ml, q: torch.Tensor, md, q_rep, quant_key) -> torch.Tensor:
         # Contexts too long for one gather buffer: the normal path splits them.
         and getattr(md, "_dcp_kvgather_groups", None) is None
     )
+
+
+def own_topk_rows(prefix: str, T: int, metadata: dict) -> list[tuple[int, int]] | None:
+    """The rows [a, b) of a T token step whose top-k this rank reads in the layer
+    with indexer cache `prefix`; None: any row."""
+    for st in _stash.values():
+        layer = st["layer"]
+        if st["T"] != T or layer.indexer.k_cache.prefix != prefix:
+            continue
+        ml = layer.mla_attn
+        if not _takes_kvgather(ml, metadata[ml.layer_name]):
+            return None
+        st["own_topk"] = True
+        return st["sl"]
+    return None
+
+
+def enter(ml, q: torch.Tensor, md, q_rep, quant_key) -> torch.Tensor:
+    """Start of the attention op: build the step's queries, pick the path."""
+    global _rt
+    _rt = None
+    st = _stash.get(q.data_ptr())
+    if st is None:
+        return q
+    q = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    layer, w = st["layer"], st["w"]
+    T, nd = int(md.num_actual_tokens), int(md.num_decode_tokens)
+    fast = quant_key is None and _takes_kvgather(ml, md, q_rep)
+    if st.pop("own_topk", False) and not fast:
+        raise RuntimeError("SP ShardQ: top-k of own rows only on the normal path")
     r = dict(st=st, nd=nd, T=T, fast=fast, done=False)
     h, qk = q.shape[1], q.shape[2]
     q_c = st["q_c"]
