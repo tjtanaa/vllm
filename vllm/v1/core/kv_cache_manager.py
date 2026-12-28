@@ -656,6 +656,7 @@ class KVCacheManager:
             request: The request to free the blocks.
 
         """
+        self.coordinator.on_request_free(request)
         self.coordinator.free(request.request_id)
 
     def remove_skipped_blocks(
@@ -690,6 +691,7 @@ class KVCacheManager:
             The request's blocks in allocation order.
 
         """
+        self.coordinator.on_request_free(request)
         return self.coordinator.pop_blocks_for_free(request.request_id)
 
     def evict_blocks(self, block_ids: set[int]) -> None:
