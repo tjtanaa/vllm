@@ -234,6 +234,38 @@ def _cap_allocator_headroom() -> None:
     )
 
 
+def check_free_memory_after_warmup() -> None:
+    """VLLM_ROCM_MIN_FREE_GIB=X: raise unless this GPU still has X GiB for
+    non-torch memory when torch has grown to its cap, so that a set of weights and
+    a KV pool that do not fit stop the start and not a request."""
+    need = envs.VLLM_ROCM_MIN_FREE_GIB
+    if need <= 0 or not current_platform.is_rocm():
+        return
+    torch.accelerator.synchronize()
+    gib = 1 << 30
+    free, total = (x / gib for x in torch.cuda.mem_get_info())
+    reserved = torch.cuda.memory_reserved() / gib
+    allocated = torch.accelerator.memory_allocated() / gib
+    cap = torch.cuda.get_per_process_memory_fraction() * total
+    room = max(0.0, cap - reserved)
+    left = free - room
+    text = (
+        f"Memory after warm-up: {left:.2f} GiB left outside torch, torch may grow "
+        f"by {room:.2f} GiB (reserved {reserved:.2f}, live {allocated:.2f}, cap "
+        f"{cap:.2f}), device free {free:.2f} of {total:.2f} GiB."
+    )
+    if left < need:
+        raise RuntimeError(
+            f"{text} VLLM_ROCM_MIN_FREE_GIB wants {need:.2f} GiB outside torch: "
+            "lower --kv-cache-memory-bytes, capture fewer graph sizes, or keep "
+            "fewer whole weights (VLLM_K3_SP_KEEP_TAIL)."
+        )
+    if room < need:
+        # Not fatal: the graphs replay in memory that torch holds already.
+        text += " Little room for torch: eager steps may run out of memory."
+    (logger.warning if room < need else logger.info)(text)
+
+
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
