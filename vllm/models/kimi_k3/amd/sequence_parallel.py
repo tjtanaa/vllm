@@ -43,6 +43,7 @@ from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.models.kimi_k3.amd.ops import sp_own_inputs
+from vllm.models.kimi_k3.amd.ops.moe_sort import prefill_sort
 from vllm.models.kimi_k3.amd.ops.weight_stream import Shard, WeightStream
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
@@ -864,13 +865,14 @@ def _gathered_routed_latent(sp: _SPState, runner, y, topk_w, topk_ids, T: int):
     proj.forward_quantized = lambda a1: (vals_all, scales_all)
     proj.min_sharded_tokens = 0
     try:
-        lat = runner.routed_experts.forward_modular(
-            x=torch.empty(T, H, dtype=y.dtype, device=sp.dev),
-            topk_weights=w_all,
-            topk_ids=ids_all,
-            shared_experts=None,
-            shared_experts_input=None,
-        )
+        with prefill_sort():
+            lat = runner.routed_experts.forward_modular(
+                x=torch.empty(T, H, dtype=y.dtype, device=sp.dev),
+                topk_weights=w_all,
+                topk_ids=ids_all,
+                shared_experts=None,
+                shared_experts_input=None,
+            )
     finally:
         del proj.forward_quantized
         del proj.min_sharded_tokens
