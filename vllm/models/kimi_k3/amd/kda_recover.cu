@@ -120,7 +120,7 @@ struct Commit {
   const long *state, *corr, *kg, *state_pitch, *corr_pitch, *kg_pitch;  // a layer: base addresses, pitches of a slot or request in elements
   const float *alog, *bias;                                             // [layers, 12], [layers, 12, 128]
   const int *src, *len, *dst, *bdst, *blen;                             // a request: slot, accepted tokens, target slot, boundary slot, tokens before the boundary
-  int src_stride, align; float bound;
+  int src_stride, align; float bound; int layers, batch;
 };
 D float bff(unsigned v) { return __builtin_bit_cast(float, v << 16); }
 #define DPP(v, ctrl, rm, old) __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(__builtin_bit_cast(int, old), __builtin_bit_cast(int, v), ctrl, rm, 0xF, true))
@@ -134,9 +134,12 @@ constexpr int Q = 4, H = 12;
 template <bool ALIGN> __global__ __launch_bounds__(512, 1) void kda_commit(Commit A) {
   __shared__ f4 key[Q * 32], dec[Q * 32];  // normalized key and decay of each token
   __shared__ float cor[Q * 128];
-  int l = blockIdx.x, b = blockIdx.y, h = blockIdx.z, tx = threadIdx.x, lane = tx & 63, w = __builtin_amdgcn_readfirstlane(tx >> 6);
+  int tx = threadIdx.x, lane = tx & 63, w = __builtin_amdgcn_readfirstlane(tx >> 6);
+  // unit = layer, request, head; a workgroup takes every gridDim.x-th one
+  for (int un = blockIdx.x, U = A.layers * A.batch * H; un < U; un += gridDim.x) {
+  int h = un % H, b = un / H % A.batch, l = un / H / A.batch;
   int src = A.src[(long)b * A.src_stride], n = A.len[b], dst = A.dst[b];
-  if (src <= 0 || n == 0 || dst <= 0) return;
+  if (src <= 0 || n == 0 || dst <= 0) continue;
   int bd = ALIGN ? A.bdst[b] : 0, bl = ALIGN ? A.blen[b] : 0;
   char* base = (char*)A.state[l]; long pitch = A.state_pitch[l] * 4;
   int s = lane & 7, v0 = w * 16 + (lane >> 3) * 2;  // 2 value rows x (4 x 4 keys)
@@ -174,9 +177,12 @@ template <bool ALIGN> __global__ __launch_bounds__(512, 1) void kda_commit(Commi
       if (ALIGN && bd > 0) __builtin_nontemporal_store(fma4(S[i][k], e, u[i]), pb + (v0 + i) * 32 + s + 8 * k);
     }
   }
+  __syncthreads();
+  }
 }
-extern "C" int kda_commit_run(const Commit* a, int layers, int batch, hipStream_t st) {
-  dim3 g(layers, batch, H);
+// groups: 0 = a workgroup for each state; else at most so many long-lived ones, which leave room for kernels of another stream
+extern "C" int kda_commit_run(const Commit* a, int groups, hipStream_t st) {
+  int U = a->layers * a->batch * H; dim3 g(groups > 0 && groups < U ? groups : U);
   if (a->align) kda_commit<true><<<g, 512, 0, st>>>(*a); else kda_commit<false><<<g, 512, 0, st>>>(*a);
   return (int)hipGetLastError();
 }

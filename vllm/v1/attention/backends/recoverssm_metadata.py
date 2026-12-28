@@ -8,6 +8,22 @@ from dataclasses import dataclass
 import torch
 
 
+# state commits launched on a second stream: (event of their end, what they read)
+_state_commits: list[tuple[torch.Event, object]] = []
+
+
+def add_state_commit(done: torch.Event, inputs: object) -> None:
+    _state_commits.append((done, inputs))
+
+
+def join_state_commits() -> None:
+    """The current stream waits for the commits that run beside it. Everything that
+    reads or copies recurrent states after a commit comes behind this."""
+    while _state_commits:
+        done, _ = _state_commits.pop()
+        torch.cuda.current_stream().wait_event(done)
+
+
 @dataclass(frozen=True)
 class RecoverSSMPostprocessMetadata:
     """Metadata used during postprocessing for align-mode prefix caching."""

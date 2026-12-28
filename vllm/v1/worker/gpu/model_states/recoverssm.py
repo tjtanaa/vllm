@@ -9,6 +9,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.recoverssm_metadata import (
     RecoverSSMMetadata,
     RecoverSSMPostprocessMetadata,
+    join_state_commits,
 )
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -26,6 +27,7 @@ class RecoverSSMState:
         *,
         for_capture: bool,
     ) -> None:
+        join_state_commits()
         if for_capture:
             self._step = None
             return
@@ -51,6 +53,7 @@ class RecoverSSMState:
         if isinstance(num_sampled, int) or step is None:
             return
 
+        join_state_commits()
         posts: list[RecoverSSMPostprocessMetadata | None] = []
         rest = list(step)
         while rest:

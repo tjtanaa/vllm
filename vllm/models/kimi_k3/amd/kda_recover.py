@@ -10,14 +10,21 @@ drafts a request. Three kernels in place of the stock ones, each with its own fa
 - `commit`: folds the accepted tokens into the FP32 states (kda_recover.cu), with the
   stock kernel's arithmetic; the plan and the conv compaction stay as they are.
 
-Off switch: VLLM_KIMI_AKR_KDA_RECOVER=0.
+The commit and the conv compaction run on a second stream beside the drafter, which has
+many small launches and leaves most compute units idle; `join_state_commits` puts the
+wait in front of everything that reads the states.
+
+Off switches: VLLM_KIMI_AKR_KDA_RECOVER=0 (all), VLLM_KIMI_AKR_KDA_COMMIT_BESIDE=0.
 """
 
+import contextlib
 import ctypes
 import logging
 import os
 
 import torch
+
+from vllm.v1.attention.backends.recoverssm_metadata import add_state_commit
 
 from . import kda_in_core
 
@@ -26,6 +33,8 @@ LO, HI, N, K, QUERY = 113, 384, 6288, 7168, 4
 SOURCE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "kda_recover.cu")
 _lib = _failed = None
 _work: dict = {}
+_side: dict = {}  # device -> the commits' stream
+BESIDE_GROUPS = 1024  # 256 are slower than no second stream, 1 a state takes all units
 
 
 class Commit(ctypes.Structure):
@@ -37,6 +46,7 @@ class Commit(ctypes.Structure):
         ]
         + [("src_stride", ctypes.c_int), ("align", ctypes.c_int)]
         + [("bound", ctypes.c_float)]
+        + [("layers", ctypes.c_int), ("batch", ctypes.c_int)]
     )
 
 
@@ -149,6 +159,30 @@ def core(layer, proj, conv_state, state, m, accepted, out) -> bool:
     return True
 
 
+def _beside() -> bool:
+    return (
+        _lib is not None
+        and os.environ.get("VLLM_KIMI_AKR_KDA_COMMIT_BESIDE", "1") != "0"
+    )
+
+
+@contextlib.contextmanager
+def beside(state_indices: torch.Tensor):
+    """Launch on the commits' stream, after all that the current one holds."""
+    if not _beside():
+        yield
+        return
+    device = state_indices.device
+    if device not in _side:
+        _side[device] = torch.cuda.Stream(device)
+    side = _side[device]
+    side.wait_event(torch.cuda.current_stream(device).record_event())
+    with torch.cuda.stream(side):
+        yield
+        # the slots stay alive until the join: the caller may drop them before
+        add_state_commit(side.record_event(), state_indices)
+
+
 def commit(context, state_indices: torch.Tensor, batch: int, align: bool) -> bool:
     """The state part of KDARecoverSSMCommitContext.commit, after its plan; False:
     nothing was launched."""
@@ -183,9 +217,11 @@ def commit(context, state_indices: torch.Tensor, batch: int, align: bool) -> boo
         state_indices.stride(0),
         int(align),
         float(context.lower_bound),
+        len(context.checkpoints),
+        batch,
     )
     r = _lib.kda_commit_run(
-        ctypes.byref(args), len(context.checkpoints), batch, _stream()
+        ctypes.byref(args), BESIDE_GROUPS if _beside() else 0, _stream()
     )
     if r:
         raise RuntimeError(f"kda_commit: HIP error {r}")

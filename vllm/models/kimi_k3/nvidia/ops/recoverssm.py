@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Kimi-K3 RecoverSSM speculative verify and accepted-state recovery."""
 
+import contextlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -956,10 +957,6 @@ class KDARecoverSSMCommitContext:
             0 if num_computed_tokens is None else num_computed_tokens.stride(0)
         )
 
-        num_layers = len(self.checkpoints)
-        conv_ref = self.conv_states[0]
-        conv_dim = conv_ref.shape[1]
-        block_history = triton.next_power_of_2(self.conv_history_len)
         _prepare_commit_plan_kernel[(batch,)](
             num_accepted_tokens,
             request_indices,
@@ -984,6 +981,22 @@ class KDARecoverSSMCommitContext:
             SPEC_QUERY_LEN=self.spec_query_len,
             num_warps=1,
         )
+        beside = contextlib.nullcontext()
+        if self.backend == "hip":
+            from vllm.models.kimi_k3.amd import kda_recover
+
+            beside = kda_recover.beside(state_indices)
+        with beside:
+            self._compact_and_commit(state_indices, batch, block_table is not None)
+
+    def _compact_and_commit(
+        self, state_indices: torch.Tensor, batch: int, align: bool
+    ) -> None:
+        """The conv compaction and the state commit of a step, after its plan."""
+        num_layers = len(self.checkpoints)
+        conv_ref = self.conv_states[0]
+        conv_dim = conv_ref.shape[1]
+        block_history = triton.next_power_of_2(self.conv_history_len)
         _compact_conv_state_kernel[(triton.cdiv(conv_dim, 256), batch, num_layers)](
             conv_ref,
             self.conv_state_base_addrs,
@@ -1001,21 +1014,17 @@ class KDARecoverSSMCommitContext:
             state_indices.stride(0),
             BLOCK_D=256,
             BLOCK_HISTORY=block_history,
-            ALIGN_MODE=block_table is not None,
+            ALIGN_MODE=align,
             num_warps=4,
         )
 
         if self.backend == "cute":
-            cute_recoverssm_commit(
-                self, state_indices, batch, align=block_table is not None
-            )
+            cute_recoverssm_commit(self, state_indices, batch, align=align)
             return
         if self.backend == "hip":
             from vllm.models.kimi_k3.amd import kda_recover
 
-            if kda_recover.commit(
-                self, state_indices, batch, block_table is not None
-            ):
+            if kda_recover.commit(self, state_indices, batch, align):
                 return
         state_ref = self.checkpoints[0]
         _, num_heads, value_dim, key_dim = state_ref.shape
@@ -1066,7 +1075,7 @@ class KDARecoverSSMCommitContext:
             BV=block_v,
             NUM_HEADS=num_heads,
             USE_LOWER_BOUND=self.lower_bound is not None,
-            ALIGN_MODE=block_table is not None,
+            ALIGN_MODE=align,
             num_warps=4,
             num_stages=2,
         )

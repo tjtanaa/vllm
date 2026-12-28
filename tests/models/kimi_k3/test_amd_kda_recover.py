@@ -144,8 +144,12 @@ def test_core_matches_three_launches(device, requests, token_major):
 
 @pytest.mark.parametrize("requests", [1, 48, 96])
 @pytest.mark.parametrize("align", [False, True])
-def test_commit_matches_triton(device, requests, align, monkeypatch):
+@pytest.mark.parametrize("beside", ["0", "1"])
+def test_commit_matches_triton(device, requests, align, beside, monkeypatch):
     from vllm.models.kimi_k3.nvidia.ops import recoverssm
+    from vllm.v1.attention.backends import recoverssm_metadata as meta
+
+    monkeypatch.setenv("VLLM_KIMI_AKR_KDA_COMMIT_BESIDE", beside)
 
     monkeypatch.setattr(recoverssm, "is_conv_state_dim_first", lambda: True)
     layers = []
@@ -191,6 +195,9 @@ def test_commit_matches_triton(device, requests, align, monkeypatch):
             layers, spec_query_len=W, max_num_reqs=96, backend=backend
         )
         context.commit(accepted, slots, offsets, **kw)
+        assert len(meta._state_commits) == (backend == "hip" and beside == "1")
+        meta.join_state_commits()
+        assert not meta._state_commits
         states.append([layer.kv_cache[1].clone() for layer in layers])
     for new, ref, (_, old) in zip(*states, before):
         assert not torch.equal(ref, old)
@@ -199,5 +206,5 @@ def test_commit_matches_triton(device, requests, align, monkeypatch):
 
 
 def test_struct_matches_the_kernel():
-    # 13 pointers, 2 ints and a float
-    assert ctypes.sizeof(kda_recover.Commit) == 13 * 8 + 16
+    # 13 pointers, 4 ints and a float
+    assert ctypes.sizeof(kda_recover.Commit) == 13 * 8 + 24
