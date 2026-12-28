@@ -713,6 +713,39 @@ class DeepseekV32IndexerMetadata:
     block_table: torch.Tensor | None = None
 
 
+@triton.jit(do_not_specialize=["num_rows", "rank"])
+def _dcp_local_seq_lens_kernel(
+    seq_lens_ptr,
+    out_ptr,
+    num_rows,
+    rank,
+    WORLD: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """One rank's `get_dcp_local_seq_lens`."""
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = row < num_rows
+    x = tl.load(seq_lens_ptr + row, mask=mask, other=0)
+    # Rows of padding requests are negative: divide towards -inf, like torch.
+    span = WORLD * INTERLEAVE
+    base = tl.where(x < 0, x - span + 1, x) // span * INTERLEAVE
+    rest = x - base * WORLD - rank * INTERLEAVE
+    rest = tl.minimum(tl.maximum(rest, 0), INTERLEAVE)
+    tl.store(out_ptr + row, base + rest, mask=mask)
+
+
+@triton.jit(do_not_specialize=["num_rows", "decode_len"])
+def _uniform_decode_seq_lens_kernel(
+    seq_lens_ptr, out_ptr, num_rows, decode_len, BLOCK: tl.constexpr
+):
+    """Per-token lengths of requests with `decode_len` tokens each."""
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = row < num_rows
+    x = tl.load(seq_lens_ptr + row // decode_len, mask=mask, other=0)
+    tl.store(out_ptr + row, x - decode_len + row % decode_len + 1, mask=mask)
+
+
 @triton.jit(do_not_specialize=["num_reqs", "num_actual_tokens", "num_tokens"])
 def _kpool_tail_slot_mapping_kernel(
     slot_mapping_ptr,
@@ -1160,17 +1193,36 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         num_decodes: int,
         seq_lens_is_buffer_view: bool,
     ) -> torch.Tensor:
+        out = (
+            seq_lens
+            if seq_lens_is_buffer_view
+            else self.decode_seq_lens_buffer[:num_decodes]
+        )
+        if (
+            current_platform.is_rocm()
+            and seq_lens.is_cuda
+            and seq_lens.dim() == 1
+            and seq_lens.is_contiguous()
+            and seq_lens.dtype == torch.int32
+            and out.shape == seq_lens.shape
+        ):
+            rows = seq_lens.numel()
+            _dcp_local_seq_lens_kernel[(triton.cdiv(rows, 128),)](
+                seq_lens,
+                out,
+                rows,
+                self.dcp_rank,
+                WORLD=self.dcp_world_size,
+                INTERLEAVE=self.cp_kv_cache_interleave_size,
+                BLOCK=128,
+            )
+            return out
         local_seq_lens = get_dcp_local_seq_lens(
             seq_lens,
             self.dcp_world_size,
             self.dcp_rank_tensor,
             self.cp_kv_cache_interleave_size,
         )
-        if seq_lens_is_buffer_view:
-            seq_lens.copy_(local_seq_lens)
-            return seq_lens
-
-        out = self.decode_seq_lens_buffer[:num_decodes]
         out.copy_(local_seq_lens)
         return out
 
@@ -1303,6 +1355,21 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             return None
         if use_native or max_decode_len <= 1:
             return global_seq_lens
+
+        if (
+            current_platform.is_rocm()
+            and global_seq_lens.is_cuda
+            and global_seq_lens.is_contiguous()
+            and global_seq_lens.dtype == torch.int32
+            and not self.use_adaptive_verification
+            and int(decode_lens_cpu.min()) == max_decode_len
+            and decode_lens_cpu.numel() * max_decode_len == num_decode_tokens
+        ):
+            out = self.global_decode_seq_lens_buffer[:num_decode_tokens]
+            _uniform_decode_seq_lens_kernel[(triton.cdiv(num_decode_tokens, 128),)](
+                global_seq_lens, out, num_decode_tokens, max_decode_len, BLOCK=128
+            )
+            return out
 
         actual_expanded = int(decode_lens_cpu.sum().item())
         if actual_expanded > 0:
