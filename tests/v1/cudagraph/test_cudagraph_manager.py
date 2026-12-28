@@ -100,8 +100,8 @@ def test_full_capture_sets_graph_pool_id_before_cuda_graph(monkeypatch):
         return lambda _mode: None
 
     @contextmanager
-    def fake_graph_capture(*args, **kwargs):
-        yield SimpleNamespace(stream=MagicMock())
+    def fake_graph_capture(device, stream):
+        yield SimpleNamespace(stream=stream or MagicMock())
 
     fake_offloader = MagicMock()
 
@@ -124,8 +124,14 @@ def test_full_capture_sets_graph_pool_id_before_cuda_graph(monkeypatch):
         ) as mock_cuda_graph,
     ):
         manager.capture(create_forward_fn)
+        mock_cuda_graph.assert_called_once()
 
-    mock_cuda_graph.assert_called_once()
+        # A re-capture keeps the stream: libraries have workspaces per stream.
+        stream = manager.capture_stream
+        manager.release_graphs()
+        manager.capture(create_forward_fn)
+        assert manager.capture_stream is stream
+        assert mock_cuda_graph.call_count == 2
 
 
 def test_piecewise_capture_uses_pcp_dummy_slot_mappings():

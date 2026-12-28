@@ -1181,6 +1181,12 @@ class EngineCore:
     ) -> list[_R]:
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
+    def reconfigure_step(self, name: str, args: list[Any]) -> list[dict[str, Any]]:
+        """Run a step of `vllm.v1.engine.reconfigure` here or on every worker."""
+        from vllm.v1.engine.reconfigure import run_step_on_ranks
+
+        return run_step_on_ranks(self, name, args)
+
     def set_weight_version(self, weight_version: str) -> None:
         self._weight_version = weight_version
 
