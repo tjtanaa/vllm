@@ -265,11 +265,16 @@ class BreakableCUDAGraphWrapper:
     _all_instances: ClassVar[weakref.WeakSet[BreakableCUDAGraphWrapper]] = (
         weakref.WeakSet()
     )
+    # Called when every graph is dropped: state that eager ops of a graph find
+    # again at replay must go with the graph.
+    on_clear_all: ClassVar[list[Callable[[], None]]] = []
 
     @classmethod
     def clear_all_graphs(cls) -> None:
         for instance in list(cls._all_instances):
             instance.clear_graphs()
+        for callback in cls.on_clear_all:
+            callback()
 
     def __init__(
         self,

@@ -119,3 +119,11 @@ def test_top_k_of_own_rows_needs_the_kv_gather(step):
     assert sq.own_topk_rows("other", T, {"mla": md}) is None
     _, md = step.attention([(0, 1, 4, 0, 4), (1, 2, 4, 4, 8)])
     assert sq.own_topk_rows("index", T, {"mla": md}) is None
+
+
+def test_dropping_the_graphs_drops_the_registered_calls(monkeypatch):
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
+
+    monkeypatch.setitem(sq._stash, -1, {"T": T})
+    BreakableCUDAGraphWrapper.clear_all_graphs()
+    assert not sq._stash

@@ -19,6 +19,7 @@ import torch
 import torch.nn.functional as F
 
 import vllm.envs as envs
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -28,6 +29,9 @@ _cap: dict | None = None
 _rt: dict | None = None
 _stash: dict[int, dict] = {}
 _weights: dict[int, dict] = {}
+# A layer call registered for a dropped graph would still answer own_topk_rows:
+# if the new code no longer takes ShardQ, the top-k of the other rows is missing.
+BreakableCUDAGraphWrapper.on_clear_all.append(_stash.clear)
 
 
 def _capturing() -> bool:
