@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The amd_kernels `moe` / `gemm` routes for the Kimi-K3.1 latent MoE decode step (TP8,
-M <= 192).
+M <= 192; up to 384 for the row counts of `akr_moe_front`).
 
 One MoE layer (`KimiMoE.forward`) on the kdamoe kernels:
 
@@ -337,7 +337,7 @@ def eligible(moe, x: torch.Tensor) -> bool:
         and x.dtype == torch.bfloat16
         and x.ndim == 2
         and x.shape[1] == moe._akr_state.hidden
-        and 1 <= x.shape[0] <= max_rows()
+        and (1 <= x.shape[0] <= max_rows() or akr_moe_front.takes(x.shape[0]))
     )
 
 
@@ -434,7 +434,7 @@ def forward(moe, x: torch.Tensor) -> torch.Tensor:
         sx.wait()
         shared = sx.output
 
-    if st.tail_ok:
+    if st.tail_ok and m <= MAX_M:
         comm = akr_runtime.latent_comm
         cols = runner._up_proj_shard_size
         view = shared.narrow(1, comm.rank * cols, cols)
@@ -454,7 +454,8 @@ def forward(moe, x: torch.Tensor) -> torch.Tensor:
                 comm, exp_out, st.norm_weight, st.up_weight, view, None, st.eps
             )
         return shared if defer_reduce else tensor_model_parallel_all_reduce(shared)
-    # stock tail (latent AR + norm + up-projection); it honours runner._akr_defer_final
+    # stock tail (latent AR + norm + up-projection), above MAX_M with the latent kernel
+    # where it takes the rows; it honours runner._akr_defer_final
     return runner._shard_up_proj_tail(exp_out, shared, None)
 
 
@@ -497,18 +498,20 @@ def swap_stream_workspaces(dev: int, a: int, b: int) -> None:
     _gemm().latent_down_swap_stream_workspaces(dev, a, b)
 
 
-def _graph_sizes() -> list[int]:
+def _graph_sizes(top: int = MAX_M) -> list[int]:
     from vllm.config import get_current_vllm_config_or_none
 
     cfg = get_current_vllm_config_or_none()
     sizes = cfg.compilation_config.cudagraph_capture_sizes if cfg else []
-    return sorted({m for m in sizes if 1 <= m <= MAX_M} | {16, MAX_M})
+    return sorted({m for m in sizes if 1 <= m <= top} | {16, MAX_M})
 
 
 def prepare_front(moes: list) -> None:
     """The one-launch front (`akr_moe_front`) for the layers `prepare` took; a TP
     collective. Row counts without a graph keep the separate launches."""
     rows = [m for m in _graph_sizes() if m <= max_rows()]
+    if max_rows() == MAX_M:
+        rows = _graph_sizes(akr_moe_front.WIDE_MAX_M)
     akr_moe_front.prepare(
         moes, rows, lambda q, m: _aux(q, m, q.gate.weight.device, _topk(q))
     )

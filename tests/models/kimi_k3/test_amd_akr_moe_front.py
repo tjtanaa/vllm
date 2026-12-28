@@ -16,6 +16,8 @@ pytest.importorskip("amd_kernels")
 WORLD = 4
 # 84 rows: the last size with the shared down projection inside; 192: the largest
 ROWS = [1, 16, 48, 84, 88, 192]
+# the wide form; 256: the last size with the shared down projection inside
+WIDE_ROWS = [193, 240, 256, 300, 384]
 
 
 def _on_gfx950() -> bool:
@@ -69,6 +71,30 @@ def _outputs(out, aux) -> dict:
     }
 
 
+def _halves(whole, layer, x) -> dict:
+    """The outputs for more than 192 rows from two launches of the whole front and
+    aiter's sort of all routes."""
+    from amd_kernels.moe.mxfp4_h3584_i3072_e896_top16.host import moe_sort
+    from amd_kernels.moe.router_sigmoid_bias_top16_e896_h7168 import host as router
+
+    parts, ids, weights = [], [], []
+    for part in x.split(192):
+        aux = router.make_aux(len(part), x.device, False)
+        out = whole(layer, part, aux)
+        parts.append((out[0].view(torch.uint8), out[1].view(torch.uint8), out[2]))
+        rows = aux["reverse_sorted"].long().view(-1, 16)
+        ids.append(aux["sorted_expert_ids"][rows // 16])
+        weights.append(aux["sorted_weights"][rows])
+    sort = moe_sort(torch.cat(ids), torch.cat(weights))
+    # aiter's sort of larger batches marks a padding row as slot 16 of token M, the front
+    # as token M; the experts look at the token only
+    tokens = sort.sorted_token_ids
+    pad = (tokens & 0xFFFFFF) == len(x)
+    sort.sorted_token_ids = tokens.masked_fill(pad, len(x))
+    out = [torch.cat(v) for v in zip(*parts)]
+    return _outputs(out, vars(sort))
+
+
 def _rank_main(rank: int, port: int) -> None:
     import torch.distributed as dist
     from amd_kernels.moe.router_sigmoid_bias_top16_e896_h7168 import host as router
@@ -81,8 +107,9 @@ def _rank_main(rank: int, port: int) -> None:
     gen = torch.Generator(device=dev).manual_seed(3)
     layer = _layer(dev, gen)
     comm = akr_moe_front.Comm(rank, WORLD, dist.group.WORLD, dev)
-    split = akr_moe_front.Front(comm, ROWS, dev)
-    whole = akr_moe_front.Front(None, ROWS, dev)
+    split = akr_moe_front.Front(comm, ROWS + WIDE_ROWS, dev)
+    halves = [m - 192 for m in WIDE_ROWS]
+    whole = akr_moe_front.Front(None, ROWS + halves, dev)
     for call in range(3):  # both mailbox slots, and the first one again
         for m in ROWS:
             x = torch.randn(m, 7168, device=dev, generator=gen).to(torch.bfloat16)
@@ -92,6 +119,15 @@ def _rank_main(rank: int, port: int) -> None:
             for name, v in want.items():
                 if name == "shared" and whole.shared_down(m) != split.shared_down(m):
                     # the separate product here is torch.mm: another summation order
+                    torch.testing.assert_close(got[name], v, rtol=2e-2, atol=1e-3)
+                else:
+                    assert torch.equal(got[name], v), (rank, call, m, name)
+            m = WIDE_ROWS[(call + ROWS.index(m)) % len(WIDE_ROWS)]
+            x = torch.randn(m, 7168, device=dev, generator=gen).to(torch.bfloat16)
+            aux = router.make_aux(m, dev, False)
+            got = _outputs(split(layer, x, aux), aux)
+            for name, v in _halves(whole, layer, x).items():
+                if name == "shared":
                     torch.testing.assert_close(got[name], v, rtol=2e-2, atol=1e-3)
                 else:
                     assert torch.equal(got[name], v), (rank, call, m, name)

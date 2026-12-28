@@ -25,6 +25,8 @@ Switches (read at load):
 - VLLM_KIMI_AKR_MOE_SPLIT_DOWN=0: one launch, each rank computes all columns.
 - VLLM_KIMI_AKR_MOE_SHARED_DOWN_IN_FRONT=0: the shared down projection stays a
   launch of its own.
+- VLLM_KIMI_AKR_MOE_FRONT_WIDE=0: 193 to 384 rows (split form only) go back to the
+  stock runner.
 - VLLM_KIMI_AKR_EXPERTS_TN512=0: 256 instead of 512 output columns a group in the
   routed experts.
 """
@@ -39,6 +41,7 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 MAX_M = 192
+WIDE_MAX_M = 384  # the split form
 LATENT, HIDDEN, SHARED, EXPERTS = 3584, 7168, 768, 896
 _OFF = ("0", "false", "off", "no", "none")
 
@@ -69,7 +72,7 @@ class Comm:
         self.rank, self.world = rank, world
         self.ctr = torch.zeros(1024, dtype=torch.int32, device=device)
         self.block, handle = ops.allocate_shared_buffer_and_handle(
-            split.box_bytes(world)
+            split.box_bytes(world, split.MT_MAX)
         )
         handles: list = [None] * world
         dist.all_gather_object(handles, handle, group=group)
@@ -117,7 +120,7 @@ def _launch_split(
 
 class Front:
     def __init__(self, comm: Comm | None, rows: list[int], device) -> None:
-        from vllm.models.kimi_k3.amd.ops.third_party.moe_front import frk
+        from vllm.models.kimi_k3.amd.ops.third_party.moe_front import frk, split
 
         _, router = _kernels()
         self.comm = comm
@@ -127,6 +130,9 @@ class Front:
         if _on("MOE_SHARED_DOWN_IN_FRONT"):
             # 224 groups: 0..rows-1 route tokens, 112 // world exchange, 112 multiply
             self.shared_hi = 112 if comm is None else 112 - 112 // comm.world
+        self.wide_shared_hi = 0
+        if self.shared_hi and comm is not None:
+            self.wide_shared_hi = split.wide_shared_max(comm.world)
 
         def z(n, dtype=torch.int32):
             return torch.zeros(n, dtype=dtype, device=device)
@@ -149,11 +155,13 @@ class Front:
                 count,
                 slabs[key],
                 flags[key],
-                z(router.WORKSPACE_WORDS),
+                z(router.WORKSPACE_WORDS if m <= MAX_M else split.WIDE_WORKSPACE),
                 shared_slabs,
             )
 
     def shared_down(self, m: int) -> bool:
+        if m > MAX_M:
+            return m <= self.wide_shared_hi
         return self.shared_lo <= m <= self.shared_hi
 
     def __call__(self, moe, x: torch.Tensor, aux: dict):
@@ -232,10 +240,18 @@ def prepare(moes: list, rows: list[int], aux_of) -> None:
         return
     tp = get_tp_group()
     dev = moes[0].gate.weight.device
-    rows = sorted({m for m in rows if 1 <= m <= MAX_M})
     comm = None
     if _on("MOE_SPLIT_DOWN") and tp.world_size in (4, 8):
         comm = Comm(tp.rank_in_group, tp.world_size, tp.cpu_group, dev)
+    wide = comm is not None and _on("MOE_FRONT_WIDE")
+    top = WIDE_MAX_M if wide else MAX_M
+    rows = sorted({m for m in rows if 1 <= m <= top})
+    if rows[-1] > MAX_M:
+        from amd_kernels.moe.mxfp4_h3584_i3072_e896_top16 import host as experts
+
+        # sizes the experts' work buffers and their check; the kernels take any count
+        experts.MAX_M = WIDE_MAX_M
+        experts._WORK.clear()  # nothing is captured yet
     with torch.inference_mode():
         new = Front(comm, rows, dev)
         for m in rows:
@@ -245,11 +261,12 @@ def prepare(moes: list, rows: list[int], aux_of) -> None:
     front = new
     logger.info(
         "Kimi-K3 MoE front: one launch, latent down projection %s, shared down "
-        "projection inside at %d..%d rows, %d row counts",
+        "projection inside at %d..%d rows, %d row counts up to %d",
         f"split over {comm.world} ranks" if comm is not None else "on every rank",
         new.shared_lo,
         new.shared_hi,
         len(rows),
+        rows[-1],
     )
 
 
