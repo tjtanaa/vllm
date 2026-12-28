@@ -34,12 +34,16 @@ same forward (begin_forward).
 import torch
 import torch.distributed._symmetric_memory as symm_mem
 
+from vllm import envs
 from vllm.triton_utils import tl, triton
 
 BR = 8
 # Workgroups per rank of ag_pull: enough to fill the links with 16-byte loads
 # and 16-row tiles, and few enough to leave the GPU to the GEMM beside the pull.
 _PULL_CTAS_PER_RANK = 5
+# Workgroups per rank of cols_chunk when nothing runs beside it. Beside a product
+# the extra ones wait for a free compute unit and hold the push up.
+_COLS_CTAS_PER_RANK_ALONE = 16
 # Workgroups that sum the previous chunk beside rs_chunk's push.
 _SUM_CTAS = 64
 # rs_chunk pushes its last chunk as Cr - Cr/_TAIL_DIV own rows, then the rest
@@ -361,6 +365,33 @@ def _pull_rows(
 
 
 @triton.jit
+def _cols_tile(
+    src_ptr,
+    src_stride,
+    src_rows,
+    src_row,
+    K,
+    t,
+    n_tiles,
+    WORLD: tl.constexpr,
+    BR: tl.constexpr,
+    BC: tl.constexpr,
+):
+    """Tile t of _push_cols (0 past n_tiles and src_rows), its rows and columns."""
+    tt = t // WORLD
+    n_ct = K // BC
+    rr = (tt // n_ct) * BR + tl.arange(0, BR)
+    c = (tt % n_ct) * BC + tl.arange(0, BC)
+    g = src_row + rr
+    v = tl.load(
+        src_ptr + g[:, None].to(tl.int64) * src_stride + c[None, :],
+        mask=((t < n_tiles) & (g < src_rows))[:, None],
+        other=0.0,
+    )
+    return v, rr, c
+
+
+@triton.jit
 def _push_cols(
     src_ptr,
     src_stride,
@@ -376,26 +407,27 @@ def _push_cols(
     WORLD: tl.constexpr,
     BR: tl.constexpr,
     BC: tl.constexpr,
+    NEXT: tl.constexpr = False,
 ):
     """Rows dst_row .. dst_row + Cr, columns rank*K .. (rank+1)*K of owner o's
     [R, WORLD * K] buffer = src rows src_row + o*Cr .. (rows past src_rows are
-    0). ctas is a multiple of WORLD, so a workgroup serves one owner."""
+    0). ctas is a multiple of WORLD, so a workgroup serves one owner. NEXT: the
+    load of a workgroup's next tile goes out before the store of this one."""
     pid = tl.program_id(0)
     o = (rank + 1 + pid) % WORLD
     pb = (tl.load(dst_a32 + o) * 32).to(tl.pointer_type(tl.bfloat16))
-    n_ct = K // BC
-    rb = tl.arange(0, BR)
-    cb = tl.arange(0, BC)
-    for t in range(pid, n_tiles, ctas):
-        tt = t // WORLD
-        rr = (tt // n_ct) * BR + rb
-        c = (tt % n_ct) * BC + cb
-        g = src_row + o * Cr + rr
-        v = tl.load(
-            src_ptr + g[:, None].to(tl.int64) * src_stride + c[None, :],
-            mask=(g < src_rows)[:, None],
-            other=0.0,
+    src_row = src_row + o * Cr
+    if NEXT:
+        v, rr, c = _cols_tile(
+            src_ptr, src_stride, src_rows, src_row, K, pid, n_tiles, WORLD, BR, BC
         )
+    for t in range(pid, n_tiles, ctas):
+        t_load = t + ctas if NEXT else t
+        v_load, rr_load, c_load = _cols_tile(
+            src_ptr, src_stride, src_rows, src_row, K, t_load, n_tiles, WORLD, BR, BC
+        )
+        if not NEXT:
+            v, rr, c = v_load, rr_load, c_load
         dst = (
             pb
             + (dst_row + rr)[:, None].to(tl.int64) * (K * WORLD)
@@ -403,6 +435,8 @@ def _push_cols(
         )
         dst = tl.max_contiguous(tl.multiple_of(dst, [1, 16]), [1, BC])
         tl.store(dst, v, cache_modifier=".wt")
+        if NEXT:
+            v, rr, c = v_load, rr_load, c_load
 
 
 @triton.jit
@@ -814,12 +848,16 @@ class SPCollectives:
         self._barrier(b)
         b.tag = key
 
-    def cols_chunk(self, x, name, ctas, j, k, R):
+    def cols_chunk(self, x, name, ctas, j, k, R, alone=False):
         """X [<= R * world, K]: this rank's column block, in token order. Returns
         own rows [R, world * K] in the symmetric buffer, of which chunk j is
         complete after this call. Every rank must have read the rows before it
-        issues the buffer's next collective."""
+        issues the buffer's next collective. alone: no other kernel runs beside
+        the push, so it may use more workgroups than ctas."""
         K, Cr = x.shape[1], R // k
+        next_load = envs.VLLM_K3_SP_COLS_NEXT_LOAD
+        if next_load and alone:
+            ctas = max(ctas, _COLS_CTAS_PER_RANK_ALONE * self.world)
         assert x.stride(1) == 1 and Cr % BR == 0 and ctas % self.world == 0
         b = self._buf(name, R * self.world * K)
         if j == 0:
@@ -840,6 +878,7 @@ class SPCollectives:
             WORLD=self.world,
             BR=BR,
             BC=bc,
+            NEXT=next_load,
             num_warps=4,
         )
         self._barrier(b)
