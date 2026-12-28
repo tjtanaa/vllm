@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from vllm import envs
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_dcp_group,
@@ -86,6 +87,7 @@ from vllm.models.kimi_k3.amd import (
     sequence_parallel,
 )
 from vllm.models.kimi_k3.amd.dsa import KimiK3DSAAttention
+from vllm.models.kimi_k3.amd.gemm_rows import add_gemm_rows
 from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
 from vllm.models.kimi_k3.amd.latent_moe_runner import ROCmLatentMoERunner
 from vllm.models.kimi_k3.amd.mega_moe import (
@@ -1056,6 +1058,9 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
         self.config = config
 
         self.vocab_size = config.vocab_size
+
+        if rocm_aiter_ops.is_enabled():
+            add_gemm_rows()
 
         if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
