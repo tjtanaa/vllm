@@ -552,6 +552,8 @@ class _Buf:
         self.prev_tag = None
         # Fixed at chunk 0 of an rs_chunk sequence for all of its chunks.
         self.rs_fast = self.rs_defer = False
+        # Barriers issued when its last collective ended; None: not in this forward.
+        self.used = None
 
 
 class SPCollectives:
@@ -562,13 +564,14 @@ class SPCollectives:
         self.group_name, self.rank, self.world, self.dev = group_name, rank, world, dev
         self.max_rows, self.max_width = max_rows, max_width
         self.bufs = {}
+        self.barriers = 0
 
     def begin_forward(self):
         """Call at the start of every forward, eager or captured. A graph holds
         one forward, so an rs_chunk entry-barrier skip never depends on host
         state from outside it (a replay can follow any eager sequence)."""
         for b in self.bufs.values():
-            b.tag = None
+            b.tag = b.used = None
 
     def _buf(self, name, numel, dtype=torch.bfloat16, width=None):
         """The buffer `name`, its rs_chunk tag moved to prev_tag."""
@@ -583,7 +586,27 @@ class SPCollectives:
         return b
 
     def _barrier(self, b):
+        self.barriers += 1
         b.h.barrier(channel=0)
+
+    def _enter(self, b):
+        """Wait until every peer is done with b's previous contents. Any barrier
+        issued since then in this forward has done that: a caller issues each
+        collective after all its earlier work, so a peer passes that barrier
+        after its last access to b. Every rank runs the same host sequence."""
+        if (
+            b.used is None
+            or b.used == self.barriers
+            or not envs.VLLM_K3_SP_SKIP_ENTRY_BARRIER
+        ):
+            self._barrier(b)
+
+    def _leave(self, b):
+        b.used = self.barriers
+
+    def touch(self, name):
+        """The caller read the buffer after a barrier of another collective."""
+        self._leave(self.bufs[name])
 
     def rs_rows(self, x, name, ctas, rows=None, out=None):
         """x: [T, N] partial, any local tensor; T may be below `rows` (the
@@ -594,7 +617,7 @@ class SPCollectives:
         assert rows % (self.world * BR) == 0 and x.stride(1) == 1 and x.shape[0] <= rows
         b = self._buf(name, rows * N)
         bc = _bc(N)
-        self._barrier(b)
+        self._enter(b)
         _push_rs_rows[(ctas,)](
             x,
             x.stride(0),
@@ -629,6 +652,7 @@ class SPCollectives:
             SUMSQ=False,
             num_warps=4,
         )
+        self._leave(b)
         return out
 
     def rs_cols(self, x, name, ctas, out=None, ss=None):
@@ -638,7 +662,7 @@ class SPCollectives:
         CW = N // self.world
         assert T % BR == 0 and x.stride(1) == 1 and CW <= 1024
         b = self._buf(name, T * N)
-        self._barrier(b)
+        self._enter(b)
         _push_rs_cols[(ctas,)](
             x,
             x.stride(0),
@@ -672,6 +696,7 @@ class SPCollectives:
             SUMSQ=True,
             num_warps=4,
         )
+        self._leave(b)
         return out, ss
 
     def ag_rows(self, x_own, name, ctas, out=None):
@@ -690,7 +715,7 @@ class SPCollectives:
             if out is None
             else out
         )
-        self._barrier(b)  # every peer is done reading the previous contents
+        self._enter(b)  # every peer is done reading the previous contents
         self._stage(x_own, full[self.rank * R : (self.rank + 1) * R])
         self._barrier(b)  # every owner's rows are in place
         _pull_ag_rows[(ctas,)](
@@ -709,6 +734,7 @@ class SPCollectives:
             BC=bc,
             num_warps=4,
         )
+        self._leave(b)
         return out
 
     @staticmethod
@@ -799,7 +825,7 @@ class SPCollectives:
                 # chunk >= 1 rows it may still be summing are written only after
                 # the next barrier. Every rank runs the same host sequence, so
                 # all skip or none does. Needs k >= 2.
-                self._barrier(b)
+                self._enter(b)
         else:
             assert not b.rs_fast or ctas % self.world == 0, (ctas, self.world)
         base = self.rank * R + j * Cr
@@ -850,12 +876,13 @@ class SPCollectives:
                 self._sum_rows(b, j * Cr + H if t else j * Cr, (j + 1) * Cr, out, ss)
         if j == k - 1 and k >= 2:
             b.tag = key
+        self._leave(b)
 
     def ag_stage(self, x_own, name):
         """Own rows [R, N] into the local buffer for ag_pull (one barrier each side)."""
         R, N = x_own.shape
         b = self._buf(name, R * self.world * N)
-        self._barrier(b)
+        self._enter(b)
         self._stage(x_own, b.t[self.rank * R * N : (self.rank + 1) * R * N].view(R, N))
         self._barrier(b)
 
@@ -865,7 +892,7 @@ class SPCollectives:
         n, N = x_part.shape
         b = self._buf(name, R * self.world * N)
         if enter:
-            self._barrier(b)
+            self._enter(b)
         base = (self.rank * R + row0) * N
         self._stage(x_part, b.t[base : base + n * N].view(n, N))
         self._barrier(b)
@@ -895,15 +922,13 @@ class SPCollectives:
             BC=bc,
             num_warps=4,
         )
+        self._leave(b)
 
     def ag_fields(self, vals, scales, ids, weights, k):
         """All-gather of the routed experts' inputs [R, .] of every rank in token
         order (block-cyclic in k chunks): 32-bit views of MXFP4 values, their
         scales, the expert ids and weights. One launch packs them into the
-        symmetric buffer and one pull unpacks them.
-
-        No entry barrier: the caller must run another barrier of all ranks after
-        this pull before the next call. (MoE tail: its reduce-scatter.)"""
+        symmetric buffer and one pull unpacks them. Runs on the current stream."""
         R, V = vals.shape
         S, K = scales.shape[1], ids.shape[1]
         N = triton.cdiv(V + S + 2 * K, 256) * 256
@@ -911,6 +936,7 @@ class SPCollectives:
         assert all(t.is_contiguous() for t in (vals, scales, ids, weights))
         T, Cr = R * self.world, R // k
         b = self._buf("f", T * N * 2, width=N * 2)
+        self._enter(b)
         n = {"V": V, "S": S, "K": K, "N": N}
         mine = b.t[self.rank * R * N * 2 :].view(torch.int32)
         _pack_fields[(triton.cdiv(R, 16), triton.cdiv(V, 256))](
@@ -925,6 +951,7 @@ class SPCollectives:
             b.a32, *out, self.rank, R, Cr, triton.cdiv(Cr, 16), ctas,
             **n, WORLD=self.world, BR=16, BC=256, num_warps=4,
         )  # fmt: skip
+        self._leave(b)
         return out
 
     def rs_enter(self, name, numel, key):
@@ -947,7 +974,7 @@ class SPCollectives:
         assert x.stride(1) == 1 and Cr % BR == 0 and ctas % self.world == 0
         b = self._buf(name, R * self.world * K)
         if j == 0:
-            self._barrier(b)
+            self._enter(b)
         bc = next(n for n in (256, 128, 64) if K % n == 0)
         _push_cols[(ctas,)](
             x,
@@ -968,12 +995,13 @@ class SPCollectives:
             num_warps=4,
         )
         self._barrier(b)
+        self._leave(b)
         return b.t[: R * self.world * K].view(R, self.world * K)
 
     def allreduce_vec(self, v, name, out=None):
         T = v.numel()
         b = self._buf(name, T * self.world, torch.float32)
-        self._barrier(b)
+        self._enter(b)
         _push_vec[(triton.cdiv(T, 1024),)](
             v, b.ptrs, self.rank, T, WORLD=self.world, BLOCK=1024, num_warps=4
         )
@@ -982,4 +1010,5 @@ class SPCollectives:
         _sum_vec[(triton.cdiv(T, 1024),)](
             b.t, out, T, WORLD=self.world, BLOCK=1024, num_warps=4
         )
+        self._leave(b)
         return out

@@ -262,6 +262,7 @@ if TYPE_CHECKING:
     VLLM_K3_SP_EARLY_INPUT: bool = True
     VLLM_K3_SP_COLS_NEXT_LOAD: bool = True
     VLLM_K3_SP_PACK_FIELDS: bool = True
+    VLLM_K3_SP_SKIP_ENTRY_BARRIER: bool = True
     VLLM_K3_SP_DRAFT_OWN_ROWS: bool = False
     VLLM_K3_FUSED_INDEXER_PREP: bool = True
     VLLM_K3_INDEXER_SAMPLED_TOPK: bool = True
@@ -2042,6 +2043,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the kernels of their all-gather instead of by eight copies.
     "VLLM_K3_SP_PACK_FIELDS": lambda: bool(
         int(os.getenv("VLLM_K3_SP_PACK_FIELDS", "1"))
+    ),
+    # With VLLM_K3_SP_PREFILL: a collective skips the barrier in front of its buffer
+    # if another barrier of this forward came after the buffer's last use.
+    "VLLM_K3_SP_SKIP_ENTRY_BARRIER": lambda: bool(
+        int(os.getenv("VLLM_K3_SP_SKIP_ENTRY_BARRIER", "1"))
     ),
     # With VLLM_K3_SP_PREFILL and a DSpark drafter: project the target's auxiliary
     # hidden states on own rows and gather the result, instead of gathering every

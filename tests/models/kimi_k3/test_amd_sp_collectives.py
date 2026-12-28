@@ -186,6 +186,18 @@ def _rs_chunk_sequences(comm, rank, world, dev, gen, tail_rows):
     comm.rs_rows(torch.zeros(VALID, 7168, device=dev).bfloat16(), "p", 64, ROWS)
     assert seq(ROWS, VALID) == 3  # another collective used the buffer
 
+    # A barrier of another collective since the last use replaces the entry one.
+    v = torch.ones(ROWS, device=dev)
+    for on, want_n in (("1", 2), ("0", 3)):
+        os.environ["VLLM_K3_SP_SKIP_ENTRY_BARRIER"] = on
+        comm.begin_forward()
+        assert seq(ROWS, VALID) == 3  # first use in a forward
+        comm.allreduce_vec(v, "v")
+        assert seq(tail_rows, tail_rows - 40) == want_n + 1
+        comm.allreduce_vec(v, "v")
+        assert seq(ROWS, VALID) == want_n
+    os.environ["VLLM_K3_SP_SKIP_ENTRY_BARRIER"] = "1"
+
     # The path is fixed at chunk 0: a fast sequence cannot fall back midway.
     x, _, out = make(ROWS, VALID)
     comm.rs_chunk(x[: ROWS // k], "p", 64, 0, k, ROWS // world, out)

@@ -217,6 +217,7 @@ class _SPState:
             torch.mm(own[r], w.t(), out=out[r])
             if finish is not None:
                 finish(j, r, out[r])
+        self.comm.touch("p")  # read by the last GEMM, after finish(0)'s barrier
         return out
 
     def ag_async(self, x_own: torch.Tensor, name: str):
