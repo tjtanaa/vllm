@@ -40,7 +40,10 @@ def begin(sp, rows: int, T: int) -> dict | None:
     """Open a sequence-parallel DSA layer call (rows padded rows, T tokens)."""
     global _cap
     _cap = None
-    if envs.VLLM_K3_SP_SHARDQ:
+    stream = getattr(sp, "stream", None)
+    # A step too small for streamed weights takes the path without ShardQ. The
+    # choice depends on `rows` only, so every step of a graph size makes the same.
+    if envs.VLLM_K3_SP_SHARDQ and (stream is None or stream.on):
         _cap = dict(
             sp=sp,
             rows=rows,
@@ -58,15 +61,11 @@ def end() -> None:
     _cap = None
 
 
-def _full_weights(layer, sp) -> dict | None:
-    w = _weights.get(id(layer))
-    if w is not None:
-        return w or None
-    if _capturing() or torch.cuda.is_current_stream_capturing():
-        return None
-    from vllm.distributed import get_tp_group
+def shards(layer) -> list | None:
+    """This rank's part of the projections a layer needs whole. None: the layer
+    does not take ShardQ."""
+    from vllm.models.kimi_k3.amd.ops.weight_stream import Shard
 
-    tp = get_tp_group()
     ml = layer.mla_attn
     qb, og, gp = layer.q_b_proj, layer.o_proj, layer.g_proj
     plain = layer.rotary_emb is None and not layer.dcp_q_replicate and layer.is_sparse
@@ -82,8 +81,46 @@ def _full_weights(layer, sp) -> dict | None:
         or any(x.dtype != torch.bfloat16 for x in (uk, uv))
         or any(getattr(m, "bias", None) is not None for m in (qb, og, gp))
     ):
+        return None
+    return [
+        Shard("q", qb.weight, 0),
+        Shard("g", gp.weight, 0),
+        Shard("o", og.weight, 1),
+        Shard("uk", uk.contiguous().flatten(0, 1), 0, (-1, *uk.shape[1:])),
+        Shard("uv", uv.contiguous().flatten(0, 1), 0, (-1, *uv.shape[1:])),
+    ]
+
+
+def _full_weights(layer, sp) -> dict | None:
+    w = _weights.get(id(layer))
+    if w is not None:
+        return w or None
+    if _capturing() or torch.cuda.is_current_stream_capturing():
+        return None
+    own = shards(layer)
+    if own is None:
         _weights[id(layer)] = {}
         return None
+    if (stream := getattr(sp, "stream", None)) is not None:
+        whole = stream.dsa(own)
+        if whole is None:
+            _weights[id(layer)] = {}
+            return None
+        w = {f"{n}_t": whole[n].t() for n in ("q", "g", "o")}
+        w.update(uk=whole["uk"], uv=whole["uv"])
+        w["out"] = torch.zeros(
+            sp.max_rows // sp.world,
+            w["o_t"].shape[1],
+            dtype=w["o_t"].dtype,
+            device=w["o_t"].device,
+        )
+        _weights[id(layer)] = w
+        return w
+    from vllm.distributed import get_tp_group
+
+    tp = get_tp_group()
+    ml = layer.mla_attn
+    qb, og, gp, uk, uv = layer.q_b_proj, layer.o_proj, layer.g_proj, ml.W_UK_T, ml.W_UV
 
     def ag(x: torch.Tensor, dim: int) -> torch.Tensor:
         return tp.all_gather(x.detach().contiguous(), dim=dim)

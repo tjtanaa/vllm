@@ -10,6 +10,7 @@ import torch
 
 from vllm.models.kimi_k3.amd import akr_moe, akr_switch
 from vllm.models.kimi_k3.amd import expert_placement as ep
+from vllm.models.kimi_k3.amd.ops import weight_stream
 from vllm.models.kimi_k3.amd.specialized_decode.hooks import SpecializedDecodeMixin
 
 
@@ -124,6 +125,7 @@ def test_holders_of_addresses_say_so():
     # A new holder must call `addresses_taken` before it reads an address.
     for f, reads in (
         (akr_moe.prepare, "lib.moe_weights("),
+        (weight_stream.WeightStream.__init__, "_peer_addresses("),
         (SpecializedDecodeMixin.build_specialized_decode, "= SpecializedDecode("),
     ):
         src = inspect.getsource(f)

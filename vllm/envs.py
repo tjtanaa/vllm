@@ -245,6 +245,7 @@ if TYPE_CHECKING:
     VLLM_K3_SP_PREFILL: bool = False
     VLLM_K3_SP_PREFILL_MIN_TOKENS: int = 4096
     VLLM_K3_SP_ROW_PROJ: int = 0
+    VLLM_K3_SP_WEIGHT_STREAM: bool = True
     VLLM_ROCM_K31_MEGA_MOE_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS: int = 1024
@@ -1928,6 +1929,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # down_proj and the latent up_proj, 139 MB a layer), 2: the KDA o_proj
     # (176 MB a layer). 0: off.
     "VLLM_K3_SP_ROW_PROJ": lambda: int(os.getenv("VLLM_K3_SP_ROW_PROJ", "0")),
+    # Read the whole weights that VLLM_K3_SP_ROW_PROJ and VLLM_K3_SP_SHARDQ need
+    # from the peers, one layer ahead (about 1 GB of buffers a GPU on Kimi-K3.1),
+    # and use both only in steps large enough to pay for it
+    # (vllm/models/kimi_k3/amd/ops/weight_stream.py). 0: gather them once and
+    # keep them (about 23 + 10 GiB a GPU).
+    "VLLM_K3_SP_WEIGHT_STREAM": lambda: bool(
+        int(os.getenv("VLLM_K3_SP_WEIGHT_STREAM", "1"))
+    ),
     "VLLM_K3_SP_PREFILL_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_K3_SP_PREFILL_MIN_TOKENS", "4096")
     ),
