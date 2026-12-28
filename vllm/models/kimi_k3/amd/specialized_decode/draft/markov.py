@@ -56,7 +56,6 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import draft_logits_row
 logger = init_logger(__name__)
 
 G_MAX = 512  # programs (two blocks each), every one resident
-SPIN = 1 << 22  # polls before a wait gives up (a stalled peer: no hang)
 TP = 8
 MBOX_BYTES = 4096  # the rank maxima's words at the start of the peer region
 _GAT0 = tl.constexpr(MBOX_BYTES // 8)  # the gathered logits' first word
@@ -71,18 +70,17 @@ def _words(key, tag):
 
 
 @triton.jit
-def _wait_keys(offs, mask, tag, SPIN: tl.constexpr):
+def _wait_keys(offs, mask, tag):
     """Poll the [n, 2] tagged words at ``offs`` until every masked one carries
-    ``tag`` -> their keys [n] (0 off ``mask``)."""
+    ``tag`` -> their keys [n] (0 off ``mask``). No limit: a rank that went on
+    without a peer's word would take another token than its peers."""
     wv = tl.load(offs, mask=mask, other=0, cache_modifier=".cv")
     ok = tl.min(tl.min(tl.where(mask, (wv >> 32) == tag, True).to(tl.int32), 1), 0)
-    n = 0
-    while (ok == 0) & (n < SPIN):
+    while ok == 0:
         wv = tl.load(offs + _opaque0(), mask=mask, other=0, cache_modifier=".cv")
         ok = tl.min(
             tl.min(tl.where(mask, (wv >> 32) == tag, True).to(tl.int32), 1), 0
         )
-        n += 1
     half = tl.arange(0, 2)[None, :]
     lo = tl.sum(tl.where(half == 0, wv & 0xFFFFFFFF, 0), 1)
     hi = tl.sum(tl.where(half == 1, wv & 0xFFFFFFFF, 0), 1)
@@ -183,7 +181,6 @@ def _dm_markov_kernel(
     ME: tl.constexpr,
     G: tl.constexpr,
     GP: tl.constexpr,
-    SPIN: tl.constexpr,
 ):
     tl.static_assert(RANK == 4 * K_CHUNK)
     pid = tl.program_id(0)
@@ -242,7 +239,7 @@ def _dm_markov_kernel(
             # the rank's maximum -> every rank
             p = tl.arange(0, GP)[:, None]
             pk = _wait_keys(
-                keys_ptr + (step * GP + p) * 2 + half, (p < G) & (half >= 0), tag, SPIN
+                keys_ptr + (step * GP + p) * 2 + half, (p < G) & (half >= 0), tag
             )
             words = _words(tl.max(pk, 0), tag)
             for q in tl.static_range(TP):
@@ -250,7 +247,7 @@ def _dm_markov_kernel(
                 tl.store(dst + (step * TP + ME) * 2 + hv, words, cache_modifier=".wt")
         src = tl.arange(0, TP)[:, None]
         rk = _wait_keys(
-            mbox_ptr + (step * TP + src) * 2 + half, (src >= 0) & (half >= 0), tag, SPIN
+            mbox_ptr + (step * TP + src) * 2 + half, (src >= 0) & (half >= 0), tag
         )
         best = tl.max(rk, 0)
         prev = (0xFFFFFFFF - (best & 0xFFFFFFFF)).to(tl.int64)
@@ -271,7 +268,6 @@ def _dm_markov_cache_kernel(
     vocab,
     NSLOT: tl.constexpr,
     CB: tl.constexpr,
-    SPIN: tl.constexpr,
 ):
     """The logits of step ``program_id(0)``, read from the rank that staged
     each slice (once every word carries the step's tag) -> the request's draft
@@ -285,11 +281,9 @@ def _dm_markov_cache_kernel(
     offs = src.to(tl.pointer_type(tl.uint64)) + _GAT0 + s * (vocab // 2) + j
     w = tl.load(offs, mask=m, other=0, cache_modifier=".cv")
     ok = tl.min(tl.where(m, (w >> 32) == tag, True).to(tl.int32), 0)
-    n = 0
-    while (ok == 0) & (n < SPIN):
+    while ok == 0:
         w = tl.load(offs + _opaque0(), mask=m, other=0, cache_modifier=".cv")
         ok = tl.min(tl.where(m, (w >> 32) == tag, True).to(tl.int32), 0)
-        n += 1
     lo = (w & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True)
     hi = ((w >> 16) & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True)
     x = tl.reshape(tl.join(lo, hi), [2 * CB])
@@ -389,7 +383,6 @@ def run(spec, st: MarkovState, base: torch.Tensor, epoch, tp_rank: int) -> None:
         ME=tp_rank,
         G=st.g,
         GP=st.gp,
-        SPIN=SPIN,
         num_warps=NUM_WARPS,
     )
     if greedy:
@@ -407,6 +400,5 @@ def run(spec, st: MarkovState, base: torch.Tensor, epoch, tp_rank: int) -> None:
         vocab,
         NSLOT=st.nslot,
         CB=CB,
-        SPIN=SPIN,
         num_warps=4,
     )

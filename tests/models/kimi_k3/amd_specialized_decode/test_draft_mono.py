@@ -508,6 +508,9 @@ def _markov_check(monkeypatch, tp_size, pp_size, rank, distributed_init_port, be
             got.draft_tokens.fill_(-1)
             if got.draft_logits is not None:
                 got.draft_logits.values.fill_(float("nan"))
+            # a rank's next step reuses the words a peer's cache launch reads
+            # (in the server the draft forward's all-reduces order the two)
+            dist.barrier()
             graph.replay()
             bad += not same(got, ref)
         assert bad == 0, f"greedy {greedy}: {bad} of 200 replays differ"
