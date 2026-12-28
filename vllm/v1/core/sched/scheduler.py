@@ -518,6 +518,16 @@ class Scheduler(SchedulerInterface):
             and self.hash_block_size < self.block_size
             and self.kv_cache_manager.coordinator.enable_partial_hash_hits
         )
+        # Opt-in: with fine-grained hits and no retained intermediate states, the
+        # only reusable states are the prompt's checkpoint, saved inside the final
+        # chunk, and the junction, which has its own stop. A state at another
+        # scheduler-block boundary is dropped, so a stop there only adds a step.
+        self.mamba_skip_connector_block_stops = (
+            envs.VLLM_MAMBA_SKIP_CONNECTOR_BLOCK_STOPS
+            and self.mamba_partial_cache_hit
+            and self.mamba_has_prefill_checkpoint_blocks
+            and self.kv_cache_manager.coordinator.retention_interval == 0
+        )
         # Opt-in: also stop at the junction, where an eagle sibling resumes. The
         # manager decides whether it can check-point there (per-group eagle bit,
         # no MTP re-prefill tail); splitting for a stop it would refuse costs a
@@ -653,6 +663,7 @@ class Scheduler(SchedulerInterface):
         if (
             getattr(self, "connector", None) is not None
             and self.block_size > block_size
+            and not getattr(self, "mamba_skip_connector_block_stops", False)
         ):
             last_full = request.num_prompt_tokens // self.block_size * self.block_size
             for stop in (
