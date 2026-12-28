@@ -41,6 +41,8 @@ BR = 8
 # Workgroups per rank of ag_pull: enough to fill the links with 16-byte loads
 # and 16-row tiles, and few enough to leave the GPU to the GEMM beside the pull.
 _PULL_CTAS_PER_RANK = 5
+# Workgroups per rank of ag_fields' pull. Nothing runs beside it.
+_FIELD_CTAS_PER_RANK = 8
 # Workgroups per rank of cols_chunk when nothing runs beside it. Beside a product
 # the extra ones wait for a free compute unit and hold the push up.
 _COLS_CTAS_PER_RANK_ALONE = 16
@@ -468,6 +470,59 @@ def _sum_vec(buf_ptr, out_ptr, T, WORLD: tl.constexpr, BLOCK: tl.constexpr):
     tl.store(out_ptr + i, acc, mask=i < T)
 
 
+@triton.jit
+def _pack_fields(
+    vals, scales, ids, weights, dst_ptr, R,
+    V: tl.constexpr, S: tl.constexpr, K: tl.constexpr, N: tl.constexpr,
+    BR: tl.constexpr, BC: tl.constexpr,
+):  # fmt: skip
+    """dst row r = [vals | scales | ids | weights] of row r, in 32-bit words."""
+    r = (tl.program_id(0) * BR + tl.arange(0, BR))[:, None]
+    m = r < R
+    c = (tl.program_id(1) * BC + tl.arange(0, BC))[None, :]
+    mv = m & (c < V)
+    tl.store(dst_ptr + r * N + c, tl.load(vals + r * V + c, mask=mv), mask=mv)
+    if tl.program_id(1) == 0:
+        e = tl.arange(0, 32)[None, :]
+        ms, mk = m & (e < S), m & (e < K)
+        d = dst_ptr + r * N + V + e
+        tl.store(d, tl.load(scales + r * S + e, mask=ms), mask=ms)
+        tl.store(d + S, tl.load(ids + r * K + e, mask=mk), mask=mk)
+        tl.store(d + S + K, tl.load(weights + r * K + e, mask=mk), mask=mk)
+
+
+@triton.jit
+def _pull_fields(
+    src_a32, vals, scales, ids, weights, rank, R, Cr, n_rt, ctas,
+    V: tl.constexpr, S: tl.constexpr, K: tl.constexpr, N: tl.constexpr,
+    WORLD: tl.constexpr, BR: tl.constexpr, BC: tl.constexpr,
+):  # fmt: skip
+    """_pull_rows for all chunks of the rows of _pack_fields, into the four tensors
+    in token order. n_rt: row tiles of one chunk of one owner."""
+    pid = tl.program_id(0)
+    o = (rank + 1 + pid) % WORLD
+    pb = (tl.load(src_a32 + o) * 32).to(tl.pointer_type(tl.int32))
+    cb = tl.arange(0, BC)[None, :]
+    for t in range(pid // WORLD, (R // Cr) * n_rt, ctas // WORLD):
+        j = t // n_rt
+        rr = (t % n_rt) * BR + tl.arange(0, BR)
+        m = (rr < Cr)[:, None]
+        src = pb + (o * R + j * Cr + rr)[:, None].to(tl.int64) * N
+        d = ((j * WORLD + o) * Cr + rr)[:, None]
+        for i in tl.static_range(N // BC):
+            c = i * BC + cb
+            p = tl.max_contiguous(tl.multiple_of(src + c, [1, 16]), [1, BC])
+            x = tl.load(p, mask=m, other=0)
+            tl.store(vals + d * V + c, x, mask=m & (c < V))
+            if (i + 1) * BC > V:
+                e = c - V
+                tl.store(scales + d * S + e, x, mask=m & (e >= 0) & (e < S))
+                e -= S
+                tl.store(ids + d * K + e, x, mask=m & (e >= 0) & (e < K))
+                e -= K
+                tl.store(weights + d * K + e, x, mask=m & (e >= 0) & (e < K))
+
+
 def _bc(n):
     for bc in (512, 256, 128, 64):
         if n % bc == 0:
@@ -515,12 +570,12 @@ class SPCollectives:
         for b in self.bufs.values():
             b.tag = None
 
-    def _buf(self, name, numel, dtype=torch.bfloat16):
+    def _buf(self, name, numel, dtype=torch.bfloat16, width=None):
         """The buffer `name`, its rs_chunk tag moved to prev_tag."""
         b = self.bufs.get(name)
         if b is None:
             cap = self.max_rows * (
-                self.max_width if dtype == torch.bfloat16 else self.world
+                (width or self.max_width) if dtype == torch.bfloat16 else self.world
             )
             b = self.bufs[name] = _Buf(cap, dtype, self.dev, self.group_name)
         assert b.t.numel() >= numel and b.t.dtype == dtype, (name, numel, b.t.numel())
@@ -840,6 +895,35 @@ class SPCollectives:
             BC=bc,
             num_warps=4,
         )
+
+    def ag_fields(self, vals, scales, ids, weights, k):
+        """All-gather of the routed experts' inputs [R, .] of every rank in token
+        order (block-cyclic in k chunks): 32-bit views of MXFP4 values, their
+        scales, the expert ids and weights. One launch packs them into the
+        symmetric buffer and one pull unpacks them. Runs on the current stream."""
+        R, V = vals.shape
+        S, K = scales.shape[1], ids.shape[1]
+        N = triton.cdiv(V + S + 2 * K, 256) * 256
+        assert R % (k * BR) == 0 and S <= 32 and K <= 32 and V + S + 2 * K <= N
+        assert all(t.is_contiguous() for t in (vals, scales, ids, weights))
+        T, Cr = R * self.world, R // k
+        b = self._buf("f", T * N * 2, width=N * 2)
+        self._barrier(b)  # every peer is done with the previous contents
+        n = {"V": V, "S": S, "K": K, "N": N}
+        mine = b.t[self.rank * R * N * 2 :].view(torch.int32)
+        _pack_fields[(triton.cdiv(R, 16), triton.cdiv(V, 256))](
+            vals, scales, ids, weights, mine, R, **n, BR=16, BC=256, num_warps=4
+        )
+        self._barrier(b)
+        out = [
+            torch.empty(T, w, dtype=torch.int32, device=self.dev) for w in (V, S, K, K)
+        ]
+        ctas = _FIELD_CTAS_PER_RANK * self.world
+        _pull_fields[(ctas,)](
+            b.a32, *out, self.rank, R, Cr, triton.cdiv(Cr, 16), ctas,
+            **n, WORLD=self.world, BR=16, BC=256, num_warps=4,
+        )  # fmt: skip
+        return out
 
     def rs_enter(self, name, numel, key):
         """The entry barrier of a following rs_chunk sequence of the same key
