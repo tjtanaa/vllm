@@ -1954,7 +1954,7 @@ class MoRIIOConnectorScheduler:
                                 (_notify_host, target_port)
                             )
 
-                        notify = dict(
+                        notify: dict[str, Any] = dict(
                             req_id=request.request_id,
                             transfer_id=request.kv_transfer_params["transfer_id"],
                             block_notify_list=block_notify_list,
@@ -3168,7 +3168,7 @@ class MoRIIOConnectorWorker:
 
     _wait_for_decode_alloc = False
     _write_fence = False
-    _reported_write_recvs: Collection[TransferId] = frozenset()
+    _reported_write_recvs: set[TransferId] | frozenset[TransferId] = frozenset()
 
     def __init__(
         self,
@@ -4535,7 +4535,7 @@ class MoRIIOConnectorWorker:
                 del pending[transfer_id]
                 failed_recving.add(mapping[transfer_id])
                 if self._write_fence:
-                    self._reported_write_recvs.add(transfer_id)
+                    self._reported_write_recvs |= {transfer_id}
             while len(pending) > _MAX_UNMATCHED_WRITE_FAILURES:
                 pending.popitem(last=False)
             done_recving |= failed_recving
@@ -4784,7 +4784,7 @@ class MoRIIOConnectorWorker:
                     self._unmatched_write_completions.add(transfer_id)
                     self._cancelled_write_recvs.add(transfer_id)
                     if self._write_fence:
-                        self._reported_write_recvs.add(transfer_id)
+                        self._reported_write_recvs |= {transfer_id}
 
     def _writer_manifest(self, decode_tp: int) -> dict[str, Any]:
         """This prefill's writers, for a decode that may fence them."""
@@ -4886,13 +4886,14 @@ class MoRIIOConnectorWorker:
         unfence: set[str],
     ) -> None:
         timeout = None
+        item: Any = None
         if pending or unfence:
             due = min((at for _, _, at, _ in pending.values()), default=math.inf)
             timeout = max(0.0, min(due - time.monotonic(), 1.0))
         try:
             kind, item = self._fence_q.get(timeout=timeout)
         except queue.Empty:
-            kind, item = "", None
+            kind = ""
         if kind == "fence" and (keys := self._fence_writer_keys(item.manifest)):
             for key in keys:
                 self._fence_refs.setdefault(key, set()).add(item.fence_id)

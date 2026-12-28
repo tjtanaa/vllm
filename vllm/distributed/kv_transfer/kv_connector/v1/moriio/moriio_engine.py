@@ -163,7 +163,7 @@ class MoRIIOWriter:
 
         """
         self._worker_ref: weakref_ref[MoRIIOConnectorWorker] = weakref_ref(worker)
-        self._write_task_q: Queue[WriteTask] = Queue()
+        self._write_task_q: Queue[WriteTask | _FenceAbort] = Queue()
         self._write_worker_started = False
         self._write_worker_lock = threading.Lock()
         self._write_state_lock = threading.Lock()

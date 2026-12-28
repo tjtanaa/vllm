@@ -515,12 +515,22 @@ def test_prefill_listener_hands_valid_aborts_to_the_writer(role):
 # -------------------------------------------------- decode scheduler
 
 
+def _connector_scheduler(scheduler):
+    connector = scheduler.connector
+    assert isinstance(connector, moriio_connector.MoRIIOConnector)
+    assert connector.connector_scheduler is not None
+    return connector.connector_scheduler
+
+
 class _Decode(_LeaseDecode):
+    fences: list
+    unfences: set
+
     def step(self, *args, fenced_ranks=range(TP_SIZE), manifests=None, acks=(), **kw):
         """As the lease decode, plus: worker ranks in fenced_ranks report the
         receives of this step's fence orders done (their fence was ok), and
         rank 0 forwards writer manifests and fence acks."""
-        connector = self.scheduler.connector.connector_scheduler
+        connector = _connector_scheduler(self.scheduler)
         out = self.scheduler.schedule()
         scheduled = [self.scheduler.requests[i] for i in out.num_scheduled_tokens]
         meta = out.kv_connector_metadata
@@ -561,7 +571,7 @@ def fence(monkeypatch, role):
     role(moriio_common.ROLE.CONSUMER)
     decode = _Decode(monkeypatch)
     decode.fences, decode.unfences = [], set()
-    connector = decode.scheduler.connector.connector_scheduler
+    connector = _connector_scheduler(decode.scheduler)
     connector._write_fence = True
     sent: list[dict] = []
     monkeypatch.setattr(moriio_connector, "make_zmq_socket", lambda **kw: _Sock(sent))
@@ -777,4 +787,4 @@ def test_write_fence_needs_the_mori_fence_api(monkeypatch, role, api):
     config = create_moriio_config(role="kv_consumer", block_size=BLOCK_SIZE)
     config.kv_transfer_config.kv_connector_extra_config["write_fence"] = True
     scheduler = create_scheduler(config)
-    assert scheduler.connector.connector_scheduler._write_fence is api
+    assert _connector_scheduler(scheduler)._write_fence is api
