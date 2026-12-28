@@ -61,6 +61,10 @@ _CTAS = 128
 _CTAS_OVERLAP = 96
 # Workgroups of the narrow column exchange (rows_gemm).
 _CTAS_COLS = 64
+# Own rows for which o_proj with its whole weight runs as one product instead of
+# _CHUNKS. Pieces of 576 to 640 rows run at half the rate of the whole; outside
+# this range the exchange hidden beside the first piece is worth more.
+_ONE_PIECE_ROWS = range(1152, 1280 + 1)
 
 _state: "_SPState | None" = None
 
@@ -174,10 +178,17 @@ class _SPState:
         del parts
         return out
 
-    def rows_gemm(self, x: torch.Tensor, rows: int, w: torch.Tensor) -> torch.Tensor:
+    def rows_gemm(
+        self,
+        x: torch.Tensor,
+        rows: int,
+        w: torch.Tensor,
+        one_piece: bool = False,
+    ) -> torch.Tensor:
         """Own rows of X @ w.T with the whole weight w [N, world * K], where x
         [<= rows, K] is this rank's column block of X. The columns of chunk j
-        are exchanged beside the GEMM of chunk j-1."""
+        are exchanged beside the GEMM of chunk j-1; with one_piece all columns
+        come first and one GEMM follows."""
         R = rows // self.world
         Cr = R // _CHUNKS
         main = torch.cuda.current_stream()
@@ -190,6 +201,10 @@ class _SPState:
                 ev = torch.cuda.Event()
                 ev.record(self.side)
                 evs.append(ev)
+        if one_piece:
+            main.wait_event(evs[-1])
+            torch.mm(own, w.t(), out=out)
+            return out
         for j, ev in enumerate(evs):
             main.wait_event(ev)
             r = slice(j * Cr, (j + 1) * Cr)
@@ -321,8 +336,10 @@ def _o_proj_rows(sp: _SPState, o_proj, rows: int, result: list):
     if whole is None:
         return _o_proj_rs(sp, o_proj, rows, result)
 
+    one = envs.VLLM_K3_SP_O_PROJ_ONE_PIECE and rows // sp.world in _ONE_PIECE_ROWS
+
     def forward(input_):
-        out = sp.rows_gemm(input_, rows, whole)
+        out = sp.rows_gemm(input_, rows, whole, one)
         result.append(out)
         return (out, None) if o_proj.return_bias else out
 

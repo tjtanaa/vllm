@@ -255,6 +255,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_K31_SHARED_EXPERT_MXFP4: bool = False
     VLLM_K3_SP_SHARDQ: bool = False
     VLLM_K3_SP_DSA_OWN_INPUTS: bool = True
+    VLLM_K3_SP_O_PROJ_ONE_PIECE: bool = True
     VLLM_K3_FUSED_INDEXER_PREP: bool = True
     VLLM_K3_INDEXER_SAMPLED_TOPK: bool = True
     VLLM_K3_INDEXER_LOGITS: bool = True
@@ -1996,6 +1997,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (vllm/models/kimi_k3/amd/ops/sp_own_inputs.py).
     "VLLM_K3_SP_DSA_OWN_INPUTS": lambda: bool(
         int(os.getenv("VLLM_K3_SP_DSA_OWN_INPUTS", "1"))
+    ),
+    # With VLLM_K3_SP_ROW_PROJ=2 or 3: run the KDA output projection of a rank's
+    # own rows as one product at the step sizes where that is faster (0: always
+    # in two pieces).
+    "VLLM_K3_SP_O_PROJ_ONE_PIECE": lambda: bool(
+        int(os.getenv("VLLM_K3_SP_O_PROJ_ONE_PIECE", "1"))
     ),
     # Kimi-K3.1 MXFP4 indexer on ROCm: fold the key LayerNorm and the top-k
     # -1 fill into the key quantize/store launch, and the FP32 head weight
