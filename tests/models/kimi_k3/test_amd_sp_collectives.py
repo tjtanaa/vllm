@@ -89,8 +89,28 @@ def _worker(rank: int, world: int, port: int) -> None:
     got = torch.empty(ROWS, 7168, device=dev, dtype=torch.bfloat16)
     comm.ag_stage(local, "x")
     for j in range(k):
-        comm.ag_pull("x", got, j, k, R, 64)
+        comm.ag_pull("x", got, j, k, R)
     assert torch.equal(got, want)
+
+    # cols_chunk: every rank's column block of the own rows, exact, with the
+    # rows past VALID zero. 1536: the KDA o_proj input at TP8.
+    block = torch.randn(VALID, 1536, device=dev, generator=gen).bfloat16()
+    padded = torch.zeros(ROWS, 1536, device=dev, dtype=torch.bfloat16)
+    padded[:VALID] = block
+    blocks = torch.empty(world, ROWS, 1536, device=dev, dtype=torch.bfloat16)
+    dist.all_gather_into_tensor(blocks, padded)
+    whole = blocks.transpose(0, 1).reshape(ROWS, world * 1536)
+    for j in range(k):
+        got = comm.cols_chunk(block, "p", 64, j, k, R)
+        done = slice(j * Cr, (j + 1) * Cr)
+        assert torch.equal(got[done], whole[mine[j]])
+
+    # rs_enter runs the entry barrier of the rs_chunk sequence after it.
+    comm.rs_enter("p", ROWS * 7168, (R, k, 7168))
+    out.zero_()
+    for j in range(k):
+        comm.rs_chunk(x[j * C : min((j + 1) * C, VALID)], "p", 64, j, k, R, out)
+    _close(out, torch.cat([full[m] for m in mine]))
     _rs_chunk_sequences(comm, rank, world, dev, gen, tail_rows)
     torch.cuda.synchronize()
     dist.destroy_process_group()

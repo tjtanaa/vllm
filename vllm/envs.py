@@ -242,6 +242,7 @@ if TYPE_CHECKING:
     VLLM_K3_LATENT_NORM_UP_PROJ: bool = True
     VLLM_K3_SP_PREFILL: bool = False
     VLLM_K3_SP_PREFILL_MIN_TOKENS: int = 4096
+    VLLM_K3_SP_ROW_PROJ: int = 0
     VLLM_ROCM_K31_MEGA_MOE_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS: int = 1024
@@ -1906,6 +1907,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the attention core and the routed experts
     # (vllm/models/kimi_k3/amd/sequence_parallel.py).
     "VLLM_K3_SP_PREFILL": lambda: bool(int(os.getenv("VLLM_K3_SP_PREFILL", "0"))),
+    # Bit mask, sequence-parallel prefill (TP routed experts, not MegaMoE): run
+    # a layer's last projections on the rank's own rows with the whole BF16
+    # weight. What crosses the links is then the narrow input of the projection
+    # instead of its 7168 wide partial output. 1: the MoE tail (shared experts'
+    # down_proj and the latent up_proj, 139 MB a layer), 2: the KDA o_proj
+    # (176 MB a layer). 0: off.
+    "VLLM_K3_SP_ROW_PROJ": lambda: int(os.getenv("VLLM_K3_SP_ROW_PROJ", "0")),
     "VLLM_K3_SP_PREFILL_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_K3_SP_PREFILL_MIN_TOKENS", "4096")
     ),

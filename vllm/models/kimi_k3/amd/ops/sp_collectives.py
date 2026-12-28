@@ -37,6 +37,9 @@ import torch.distributed._symmetric_memory as symm_mem
 from vllm.triton_utils import tl, triton
 
 BR = 8
+# Workgroups per rank of ag_pull: enough to fill the links with 16-byte loads
+# and 16-row tiles, and few enough to leave the GPU to the GEMM beside the pull.
+_PULL_CTAS_PER_RANK = 5
 # Workgroups that sum the previous chunk beside rs_chunk's push.
 _SUM_CTAS = 64
 # rs_chunk pushes its last chunk as Cr - Cr/_TAIL_DIV own rows, then the rest
@@ -316,6 +319,90 @@ def _pull_ag_rows(
         src = (o * R + src0 + rr)[:, None].to(tl.int64) * N + c[None, :]
         dst = (dst0 + o * C + rr)[:, None].to(tl.int64) * N + c[None, :]
         tl.store(out_ptr + dst, tl.load(_peer(buf_ptrs, o, tl.bfloat16) + src))
+
+
+@triton.jit
+def _pull_rows(
+    src_a32,
+    out_a32,
+    rank,
+    R,
+    Cr,
+    src0,
+    dst0,
+    N,
+    n_tiles,
+    ctas,
+    WORLD: tl.constexpr,
+    BR: tl.constexpr,
+    BC: tl.constexpr,
+):
+    """Rows dst0 + o*Cr .. (Cr of them) of out = rows o*R + src0 .. of owner o's
+    buffer. ctas is a multiple of WORLD, so a workgroup reads from one owner.
+    Addresses come in 32-byte units: the hints give back the 16-byte alignment
+    that a cast from an integer loses (without them the loads are 2 bytes)."""
+    pid = tl.program_id(0)
+    o = (rank + 1 + pid) % WORLD
+    pb = (tl.load(src_a32 + o) * 32).to(tl.pointer_type(tl.bfloat16))
+    ob = (out_a32 * 32).to(tl.pointer_type(tl.bfloat16))
+    n_ct = N // BC
+    rb = tl.arange(0, BR)
+    cb = tl.arange(0, BC)
+    for t in range(pid, n_tiles, ctas):
+        tt = t // WORLD
+        rr = (tt // n_ct) * BR + rb
+        c = (tt % n_ct) * BC + cb
+        m = (rr < Cr)[:, None]
+        src = pb + (o * R + src0 + rr)[:, None].to(tl.int64) * N + c[None, :]
+        dst = ob + (dst0 + o * Cr + rr)[:, None].to(tl.int64) * N + c[None, :]
+        src = tl.max_contiguous(tl.multiple_of(src, [1, 16]), [1, BC])
+        dst = tl.max_contiguous(tl.multiple_of(dst, [1, 16]), [1, BC])
+        tl.store(dst, tl.load(src, mask=m, other=0.0), mask=m)
+
+
+@triton.jit
+def _push_cols(
+    src_ptr,
+    src_stride,
+    src_rows,
+    dst_a32,
+    rank,
+    dst_row,
+    src_row,
+    Cr,
+    K,
+    n_tiles,
+    ctas,
+    WORLD: tl.constexpr,
+    BR: tl.constexpr,
+    BC: tl.constexpr,
+):
+    """Rows dst_row .. dst_row + Cr, columns rank*K .. (rank+1)*K of owner o's
+    [R, WORLD * K] buffer = src rows src_row + o*Cr .. (rows past src_rows are
+    0). ctas is a multiple of WORLD, so a workgroup serves one owner."""
+    pid = tl.program_id(0)
+    o = (rank + 1 + pid) % WORLD
+    pb = (tl.load(dst_a32 + o) * 32).to(tl.pointer_type(tl.bfloat16))
+    n_ct = K // BC
+    rb = tl.arange(0, BR)
+    cb = tl.arange(0, BC)
+    for t in range(pid, n_tiles, ctas):
+        tt = t // WORLD
+        rr = (tt // n_ct) * BR + rb
+        c = (tt % n_ct) * BC + cb
+        g = src_row + o * Cr + rr
+        v = tl.load(
+            src_ptr + g[:, None].to(tl.int64) * src_stride + c[None, :],
+            mask=(g < src_rows)[:, None],
+            other=0.0,
+        )
+        dst = (
+            pb
+            + (dst_row + rr)[:, None].to(tl.int64) * (K * WORLD)
+            + (rank * K + c)[None, :]
+        )
+        dst = tl.max_contiguous(tl.multiple_of(dst, [1, 16]), [1, BC])
+        tl.store(dst, v, cache_modifier=".wt")
 
 
 @triton.jit
@@ -683,29 +770,69 @@ class SPCollectives:
         self._stage(x_own, b.t[self.rank * R * N : (self.rank + 1) * R * N].view(R, N))
         self._barrier(b)
 
-    def ag_pull(self, name, out, j, k, R, ctas):
+    def ag_pull(self, name, out, j, k, R):
         """out[j C:(j+1) C] (token order) = every owner's local rows
-        [j Cr, (j+1) Cr) staged by ag_stage."""
+        [j Cr, (j+1) Cr) staged by ag_stage. out starts at a 32-byte address."""
         N = out.shape[1]
-        Cr, C = R // k, R // k * self.world
+        Cr = R // k
         b = self._buf(name, R * self.world * N)
-        bc = _bc(N)
-        _pull_ag_rows[(ctas,)](
-            b.ptrs,
-            out,
+        bc, br = _bc(N), 2 * BR
+        assert out.data_ptr() % 32 == 0
+        ctas = _PULL_CTAS_PER_RANK * self.world
+        _pull_rows[(ctas,)](
+            b.a32,
+            out.data_ptr() // 32,
             self.rank,
             R,
             Cr,
             j * Cr,
-            j * C,
-            Cr,
+            j * Cr * self.world,
             N,
-            (Cr // BR) * (N // bc) * self.world,
+            triton.cdiv(Cr, br) * (N // bc) * self.world,
+            ctas,
+            WORLD=self.world,
+            BR=br,
+            BC=bc,
+            num_warps=4,
+        )
+
+    def rs_enter(self, name, numel, key):
+        """The entry barrier of a following rs_chunk sequence of the same key
+        (R, k, N), which then skips its own."""
+        b = self._buf(name, numel)
+        self._barrier(b)
+        b.tag = key
+
+    def cols_chunk(self, x, name, ctas, j, k, R):
+        """X [<= R * world, K]: this rank's column block, in token order. Returns
+        own rows [R, world * K] in the symmetric buffer, of which chunk j is
+        complete after this call. Every rank must have read the rows before it
+        issues the buffer's next collective."""
+        K, Cr = x.shape[1], R // k
+        assert x.stride(1) == 1 and Cr % BR == 0 and ctas % self.world == 0
+        b = self._buf(name, R * self.world * K)
+        if j == 0:
+            self._barrier(b)
+        bc = next(n for n in (256, 128, 64) if K % n == 0)
+        _push_cols[(ctas,)](
+            x,
+            x.stride(0),
+            x.shape[0],
+            b.a32,
+            self.rank,
+            j * Cr,
+            j * Cr * self.world,
+            Cr,
+            K,
+            (Cr // BR) * (K // bc) * self.world,
+            ctas,
             WORLD=self.world,
             BR=BR,
             BC=bc,
             num_warps=4,
         )
+        self._barrier(b)
+        return b.t[: R * self.world * K].view(R, self.world * K)
 
     def allreduce_vec(self, v, name, out=None):
         T = v.numel()

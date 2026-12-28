@@ -57,6 +57,8 @@ _ROW_ALIGN = _CHUNKS * 64
 # Workgroups of a collective on the critical path / beside compute.
 _CTAS = 128
 _CTAS_OVERLAP = 96
+# Workgroups of the narrow column exchange (rows_gemm).
+_CTAS_COLS = 64
 
 _state: "_SPState | None" = None
 
@@ -161,7 +163,29 @@ class _SPState:
         del parts
         return out
 
-    def ag_async(self, x_own: torch.Tensor, name: str, ctas: int = _CTAS):
+    def rows_gemm(self, x: torch.Tensor, rows: int, w: torch.Tensor) -> torch.Tensor:
+        """Own rows of X @ w.T with the whole weight w [N, world * K], where x
+        [<= rows, K] is this rank's column block of X. The columns of chunk j
+        are exchanged beside the GEMM of chunk j-1."""
+        R = rows // self.world
+        Cr = R // _CHUNKS
+        main = torch.cuda.current_stream()
+        out = torch.empty(R, w.shape[0], dtype=x.dtype, device=x.device)
+        evs = []
+        self.side.wait_stream(main)
+        with torch.cuda.stream(self.side):
+            for j in range(_CHUNKS):
+                own = self.comm.cols_chunk(x, "p", _CTAS_COLS, j, _CHUNKS, R)
+                ev = torch.cuda.Event()
+                ev.record(self.side)
+                evs.append(ev)
+        for j, ev in enumerate(evs):
+            main.wait_event(ev)
+            r = slice(j * Cr, (j + 1) * Cr)
+            torch.mm(own[r], w.t(), out=out[r])
+        return out
+
+    def ag_async(self, x_own: torch.Tensor, name: str):
         """All-gather of own rows into token order; one event per chunk."""
         x_own = x_own.contiguous()
         R = x_own.shape[0]
@@ -170,12 +194,12 @@ class _SPState:
         )
         self.on_side(lambda: self.comm.ag_stage(x_own, name))
         evs = [
-            self.on_side(lambda j=j: self.comm.ag_pull(name, out, j, _CHUNKS, R, ctas))
+            self.on_side(lambda j=j: self.comm.ag_pull(name, out, j, _CHUNKS, R))
             for j in range(_CHUNKS)
         ]
         return out, evs
 
-    def ag(self, x_own, name: str = "x", ctas: int = _CTAS):
+    def ag(self, x_own, name: str = "x"):
         """All-gather of own rows; x_own may be a QuantizedActivation."""
         main = torch.cuda.current_stream()
         if isinstance(x_own, QuantizedActivation):
@@ -184,8 +208,8 @@ class _SPState:
             data = x_own.data.contiguous().view(torch.uint8).view(torch.bfloat16)
             sc = torch.zeros(R, 64, dtype=torch.bfloat16, device=self.dev)
             sc.view(torch.float32)[:, 0] = x_own.scale.reshape(R).float()
-            d_out, d_evs = self.ag_async(data, name, ctas)
-            s_out, s_evs = self.ag_async(sc, "p", ctas)
+            d_out, d_evs = self.ag_async(data, name)
+            s_out, s_evs = self.ag_async(sc, "p")
             main.wait_event(s_evs[-1])
             scale = s_out.view(torch.float32)[:, 0]
             scale = scale.reshape(T, *x_own.scale.shape[1:]).to(x_own.scale.dtype)
@@ -196,7 +220,7 @@ class _SPState:
                 torch.Size((T, *x_own.orig_shape[1:])),
                 x_own.quant_key,
             )
-        out, evs = self.ag_async(x_own, name, ctas)
+        out, evs = self.ag_async(x_own, name)
         main.wait_event(evs[-1])
         return out
 
@@ -212,6 +236,38 @@ class _Override:
 
     def __exit__(self, *exc):
         del self.module.forward
+
+
+def _whole_weight(sp: _SPState, linear) -> torch.Tensor | None:
+    """The whole BF16 weight of a row-parallel linear, gathered once by the first
+    (eager) forward, so the KV cache is sized with it. None: not supported."""
+    w = getattr(linear, "_k3_sp_whole", None)
+    if w is None:
+        if (
+            type(linear.quant_method).__name__ != "UnquantizedLinearMethod"
+            or getattr(linear, "bias", None) is not None
+            or linear.weight.dtype != torch.bfloat16
+            or linear.weight.shape[1] % 64
+            or envs.VLLM_BATCH_INVARIANT
+        ):
+            return None
+        w = linear._k3_sp_whole = sp.tp.all_gather(linear.weight.contiguous(), dim=1)
+    return w
+
+
+def _o_proj_rows(sp: _SPState, o_proj, rows: int, result: list):
+    """o_proj.forward on own rows: its input, this rank's heads, goes to the row
+    owners, which multiply with the whole weight. No reduce-scatter."""
+    whole = _whole_weight(sp, o_proj)
+    if whole is None:
+        return _o_proj_rs(sp, o_proj, rows, result)
+
+    def forward(input_):
+        out = sp.rows_gemm(input_, rows, whole)
+        result.append(out)
+        return (out, None) if o_proj.return_bias else out
+
+    return forward
 
 
 def _o_proj_rs(sp: _SPState, o_proj, rows: int, result: list):
@@ -536,7 +592,7 @@ def _mega_moe_local(
         res = runner._k3_local_down(shared)
     else:
         # Gathered after MegaMoE, never beside it (see _moe).
-        x, ev_x = sp.ag_async(y, "x", _CTAS_OVERLAP)
+        x, ev_x = sp.ag_async(y, "x")
         main.wait_event(ev_x[-1])
         act = mlp.act_fn(mlp.gate_up_proj(x)[0])
         res = sp.rs_pipelined(
@@ -578,7 +634,7 @@ def _moe(
         # The shared experts' input. Gathered after MegaMoE, never beside it:
         # both wait on their peers, and two such kernels on two streams could
         # each hold the CUs the other needs on some rank.
-        x, ev_x = sp.ag_async(y, "x", _CTAS_OVERLAP)
+        x, ev_x = sp.ag_async(y, "x")
         keep: tuple = ()
     else:
         lat, x, ev_x, keep = _gathered_routed_latent(sp, runner, y, topk_w, topk_ids, T)
@@ -613,7 +669,7 @@ def _gathered_routed_latent(sp: _SPState, runner, y, topk_w, topk_ids, T: int):
         o += n
     gathered = sp.ag(packed, "p")
     # The shared experts' input, gathered beside the routed experts.
-    x, ev_x = sp.ag_async(y, "x", _CTAS_OVERLAP)
+    x, ev_x = sp.ag_async(y, "x")
     gb, o, parts = gathered.view(torch.uint8), 0, []
     for n in widths:
         parts.append(gb[:, o : o + n].contiguous())
@@ -647,6 +703,10 @@ def _gathered_routed_latent(sp: _SPState, runner, y, topk_w, topk_ids, T: int):
 def _moe_tail(sp: _SPState, moe, runner, lat, x, ev_x, keep, rows, H, T, main):
     """Latent column reduce-scatter beside the shared experts, the latent
     RMSNorm and up_proj, and the reduce-scatter of the sum to own rows."""
+    if envs.VLLM_K3_SP_ROW_PROJ & 1:
+        down = _whole_weight(sp, moe.shared_experts.down_proj)
+        if down is not None:
+            return _moe_tail_rows(sp, moe, runner, lat, x, ev_x, keep, rows, down, main)
     up = _up_proj_rows(sp, runner)
     cw = lat.shape[1] // sp.world
     lat_cols = torch.empty(T, cw, dtype=torch.bfloat16, device=sp.dev)
@@ -679,6 +739,44 @@ def _moe_tail(sp: _SPState, moe, runner, lat, x, ev_x, keep, rows, H, T, main):
     out = sp.rs_pipelined(rows, H, shared_and_up)
     # keep (packed, gathered), x and lat were read on the side stream; the
     # waits above ordered those reads before any reuse of their memory.
+    del keep, x, lat
+    return out
+
+
+def _moe_tail_rows(
+    sp: _SPState, moe, runner, lat, x, ev_x, keep, rows: int, down, main
+) -> torch.Tensor:
+    """_moe_tail on own rows: latent reduce-scatter by rows beside the shared
+    experts' gate_up, then down_proj (rows_gemm), RMSNorm and up_proj with whole
+    weights. No reduce-scatter of the 7168 wide sum."""
+    t = runner.routed_output_transform
+    up = getattr(runner, "_k3_sp_up_whole", None)
+    if up is None:
+        up = sp.tp.all_gather(t.up_proj.weight.contiguous(), dim=0)
+        runner._k3_sp_up_whole = up
+    R = rows // sp.world
+    lat_own = torch.empty(R, lat.shape[1], dtype=torch.bfloat16, device=sp.dev)
+
+    # Every rank is here before the GEMM below starts: beside it the barrier
+    # would wait for free compute units on the slowest rank.
+    N = lat.shape[1]
+    main.wait_event(
+        sp.on_side(lambda: sp.comm.rs_enter("p", rows * N, (R, _CHUNKS, N)))
+    )
+
+    def latent_rs(lat=lat):
+        for j in range(_CHUNKS):
+            part = lat[sp.chunk(j, rows)]
+            sp.comm.rs_chunk(part, "p", _CTAS_COLS, j, _CHUNKS, R, lat_own)
+
+    ev_lat = sp.on_side(latent_rs)
+    main.wait_event(ev_x[-1])
+    mlp = moe.shared_experts
+    act = mlp.act_fn(mlp.gate_up_proj(x)[0])
+    out = sp.rows_gemm(act, rows, down)
+    main.wait_event(ev_lat)
+    out.addmm_(t.norm(lat_own), up.t())
+    # Read on the side stream; the waits above ordered those reads.
     del keep, x, lat
     return out
 
@@ -721,9 +819,13 @@ def _layer(
     else:
         x_all, override_in = _first_rows(sp.ag(x), T), contextlib.nullcontext()
     result: list[torch.Tensor] = []
+    kda_rows = envs.VLLM_K3_SP_ROW_PROJ & 2 and isinstance(
+        attn, lin.KimiK3DeltaAttention
+    )
+    o_proj_forward = _o_proj_rows if kda_rows else _o_proj_rs
     shardq = sp_shardq.begin(sp, rows, T) if in_proj is None else None
     o_fwd = sp_shardq.o_proj_forward(
-        shardq, _o_proj_rs(sp, attn.o_proj, rows, result), attn.o_proj, result
+        shardq, o_proj_forward(sp, attn.o_proj, rows, result), attn.o_proj, result
     )
     try:
         with override_in, _Override(attn.o_proj, o_fwd):
