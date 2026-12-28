@@ -14,8 +14,10 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+# Sequence-parallel ShardQ: two ranges of rows, across chunks and requests.
+@pytest.mark.parametrize("own_rows", [None, [(0, 165), (660, 825)]])
 @pytest.mark.parametrize("rank", [0, 7])
-def test_one_launch_selects_the_same_keys(monkeypatch, rank):
+def test_one_launch_selects_the_same_keys(monkeypatch, rank, own_rows):
     """Requests of several lengths, one of them cut into two chunks of rows."""
     from vllm.models.kimi_k3.amd import akr_config
     from vllm.models.kimi_k3.amd import akr_indexer_prefill as akr
@@ -39,6 +41,9 @@ def test_one_launch_selects_the_same_keys(monkeypatch, rank):
         return buffers[0].copy_(payload), buffers[1].copy_(scales)
 
     monkeypatch.setattr(prefill, "stage_keys", stage)
+    monkeypatch.setattr(
+        prefill, "replace", lambda chunk, **kw: SimpleNamespace(**{**vars(chunk), **kw})
+    )
     torch.manual_seed(rank)
     # (length, chunks of new rows)
     requests = [(30000, [700, 90]), (9000, [130]), (20011, [401])]
@@ -78,7 +83,9 @@ def test_one_launch_selects_the_same_keys(monkeypatch, rank):
             chunks=chunks, plans=plans, own=None, one_launch=None
         )
         out = torch.full((token, 2048), -7, dtype=torch.int32, device="cuda")
-        prefill.prefill_chunks(q, weights, None, out, metadata, ranks, 1, 0.5)
+        prefill.prefill_chunks(
+            q, weights, None, out, metadata, ranks, 1, 0.5, own_rows=own_rows
+        )
         launched = metadata.one_launch is not None and metadata.one_launch[0]
         assert bool(launched) == (switch == "1")
         outs.append(out)

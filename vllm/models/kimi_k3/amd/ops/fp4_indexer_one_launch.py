@@ -64,8 +64,12 @@ def _tile_rows(pages, largest, rows, pitch, max_logits_bytes) -> int:
     return min(8192, tile) // GROUP * GROUP
 
 
-def _build(metadata, max_logits_bytes) -> _Geometry | None:
-    """The step's geometry, None if its keys do not fit the reserved scratch."""
+def _build(metadata, max_logits_bytes, own_rows=None) -> _Geometry | None:
+    """The step's geometry, None if its keys do not fit the reserved scratch.
+
+    With `own_rows` ([a, b) token ranges) it holds only these rows. Then ranks may
+    decide differently: both ways stage the same keys, and nothing else is gathered.
+    """
     stages, spans, rows, row_starts, row_ends = [], [], [], [], []
     key, base, pages, longest = None, 0, 0, 0
     for chunk, plan in zip(metadata.chunks, metadata.plans, strict=True):
@@ -78,6 +82,22 @@ def _build(metadata, max_logits_bytes) -> _Geometry | None:
         ks, ke = chunk.global_cu_seqlen_ks, chunk.global_cu_seqlen_ke
         if ks is None:
             ks, ke = chunk.cu_seqlen_ks, chunk.cu_seqlen_ke
+        if own_rows is not None:
+            lo, hi = chunk.token_start, chunk.token_end
+            own = [(max(a, lo), min(b, hi)) for a, b in own_rows if a < hi and b > lo]
+            if not own:
+                continue
+            # Padding repeats the last row: written twice, with the same keys.
+            count = sum(b - a for a, b in own)
+            end = own[-1][1]
+            own += [(end - 1, end)] * (-count % GROUP)
+            row_starts += [ks[a - lo : b - lo] + base * PAGE for a, b in own]
+            row_ends += [ke[a - lo : b - lo] + base * PAGE for a, b in own]
+            rows += [torch.arange(a, b) for a, b in own]
+            count += -count % GROUP
+            spans.append((lo, hi, count, count))
+            longest = max(longest, chunk.max_seqlen_k)
+            continue
         padded = triton.cdiv(plan.per_rank, GROUP) * GROUP
         first = min(plan.first, chunk.token_end)
         last = min(first + plan.per_rank, chunk.token_end)
@@ -90,6 +110,8 @@ def _build(metadata, max_logits_bytes) -> _Geometry | None:
         rows.append(row)
         spans.append((chunk.token_start, chunk.token_end, plan.per_rank, padded))
         longest = max(longest, chunk.max_seqlen_k)
+    if not rows:
+        return None
     # A window of n keys may begin inside a page.
     pitch = triton.cdiv(longest + PAGE - 1, PAGE) * PAGE
     tile = _tile_rows(
@@ -118,10 +140,10 @@ def _build(metadata, max_logits_bytes) -> _Geometry | None:
 
 
 def serves(metadata, out) -> bool:
-    """More than one chunk, on the amd-kernels scorer and top-k."""
+    """More than one chunk or logits tile, on the amd-kernels scorer and top-k."""
     return (
         os.environ.get("VLLM_KIMI_INDEXER_ONE_LAUNCH", "1") != "0"
-        and len(metadata.plans) > 1
+        and sum(len(plan.queries) for plan in metadata.plans) > 1
         and out.shape[1] == akr.TOPK
         and akr.score_on()
         and akr.topk_on()
@@ -130,7 +152,7 @@ def serves(metadata, out) -> bool:
 
 
 def prefill_one_launch(
-    q, weights, cache, out, metadata, world, interleave, weight_scale
+    q, weights, cache, out, metadata, world, interleave, weight_scale, own_rows=None
 ) -> bool:
     """False, with nothing done, if the step has to go chunk by chunk."""
     from amd_kernels.indexer.mxfp4_indexer_common import (
@@ -141,9 +163,10 @@ def prefill_one_launch(
     from .fp4_indexer_prefill import _max_logits_bytes, stage_keys
 
     # Built once a step, for all layers of the attention group.
-    if metadata.one_launch is None:
-        metadata.one_launch = (_build(metadata, _max_logits_bytes()),)
-    (geometry,) = metadata.one_launch
+    if metadata.one_launch is None or metadata.one_launch[1] != own_rows:
+        geometry = _build(metadata, _max_logits_bytes(), own_rows)
+        metadata.one_launch = (geometry, own_rows)
+    geometry = metadata.one_launch[0]
     if geometry is None:
         return False
     device = q.device
@@ -180,6 +203,9 @@ def prefill_one_launch(
         )
     # The reservation has no room for the logits beside the gather.
     del logits, scored, payload, scales, views, q, weights
+    if own_rows is not None:
+        out.index_copy_(0, geometry.rows, mine)
+        return True
     gathered = get_dcp_group().all_gather(mine, dim=0) if world > 1 else mine
     gathered = gathered.view(world, total, -1)
     offset = 0

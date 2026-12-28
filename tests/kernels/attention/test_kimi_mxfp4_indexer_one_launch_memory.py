@@ -72,3 +72,22 @@ def test_all_ranks_decide_alike():
         for rank in range(RANKS)
     ]
     assert len({(g is None, g and g.tile, g and g.rows.numel()) for g in built}) == 1
+
+
+def test_own_rows_of_several_chunks():
+    metadata = _metadata([3000, 2000, 1000], 100)
+    geometry = one_launch._build(metadata, MAX_LOGITS, [(95, 103), (210, 215)])
+    assert geometry is not None
+    rows = geometry.rows.tolist()
+    assert sorted(set(rows)) == [*range(95, 103), *range(210, 215)]
+    # A scorer group of 8 rows holds one chunk only.
+    assert all(len({r // 100 for r in rows[i : i + 8]}) == 1 for i in range(0, 24, 8))
+    first_key = [0, 47 * 64, (47 + 32) * 64]
+    keys = [3000, 2000, 1000]
+    for row, start, end in zip(
+        rows, geometry.row_starts.tolist(), geometry.row_ends.tolist(), strict=True
+    ):
+        chunk = row // 100
+        assert start == first_key[chunk]
+        assert end - start == keys[chunk] - 99 + row % 100
+    assert one_launch._build(metadata, MAX_LOGITS, [(400, 500)]) is None
