@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The prefill key search in one launch stays inside the reserved scratch (CPU)."""
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -91,3 +92,22 @@ def test_own_rows_of_several_chunks():
         assert start == first_key[chunk]
         assert end - start == keys[chunk] - 99 + row % 100
     assert one_launch._build(metadata, MAX_LOGITS, [(400, 500)]) is None
+
+
+@pytest.mark.parametrize("packed", [True, False])
+def test_amd_kernels_without_packed_logits_is_not_served(monkeypatch, packed):
+    def new(q, *, packed=False):
+        pass
+
+    def old(q):
+        pass
+
+    common = SimpleNamespace(mxfp4_prefill_score=new if packed else old)
+    for name in ("amd_kernels", "amd_kernels.indexer"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setitem(sys.modules, "amd_kernels.indexer.mxfp4_indexer_common", common)
+    one_launch._packed_scorer.cache_clear()
+    try:
+        assert one_launch._packed_scorer() is packed
+    finally:
+        one_launch._packed_scorer.cache_clear()

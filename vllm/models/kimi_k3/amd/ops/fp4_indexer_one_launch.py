@@ -11,16 +11,21 @@ at the first page of its own window, so the pitch is the longest window. Each
 rank keeps the rows it had, and the selection is the same bit for bit.
 """
 
+import inspect
 import os
 from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 
 from vllm.distributed.parallel_state import get_dcp_group
+from vllm.logger import init_logger
 from vllm.triton_utils import triton
 
 from .. import akr_indexer_prefill as akr
 from .fp4_indexer import quantize_queries
+
+logger = init_logger(__name__)
 
 PAGE = 64
 # Rows of one workgroup of the scorer: a group must not hold rows of two chunks.
@@ -139,6 +144,20 @@ def _build(metadata, max_logits_bytes, own_rows=None) -> _Geometry | None:
     )
 
 
+@lru_cache(maxsize=1)
+def _packed_scorer() -> bool:
+    """Whether the installed amd-kernels scorer takes packed logits."""
+    from amd_kernels.indexer.mxfp4_indexer_common import mxfp4_prefill_score
+
+    if "packed" in inspect.signature(mxfp4_prefill_score).parameters:
+        return True
+    logger.warning(
+        "This amd-kernels has no packed indexer logits: the prefill key search "
+        "runs chunk by chunk."
+    )
+    return False
+
+
 def serves(metadata, out) -> bool:
     """More than one chunk or logits tile, on the amd-kernels scorer and top-k."""
     return (
@@ -148,6 +167,7 @@ def serves(metadata, out) -> bool:
         and akr.score_on()
         and akr.topk_on()
         and any(plan.use_topk for plan in metadata.plans)
+        and _packed_scorer()
     )
 
 
