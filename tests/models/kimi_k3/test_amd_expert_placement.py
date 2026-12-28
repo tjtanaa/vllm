@@ -96,7 +96,12 @@ def _moe():
 def test_early_registration_of_addresses_stops_everything(monkeypatch):
     monkeypatch.setattr(akr_switch, "on", lambda name: True)
     seen = []
-    monkeypatch.setattr(akr_moe, "expert_params", lambda r: seen.append(r) or [])
+
+    def expert_params(r):
+        seen.append(r)
+        return []
+
+    monkeypatch.setattr(akr_moe, "expert_params", expert_params)
     ep.addresses_taken("a peer registration")
     ep.place([_moe()])
     assert not seen
@@ -107,7 +112,7 @@ def test_without_the_own_expert_kernel_only_on_request(monkeypatch, mode, runs):
     # conc 1 and the P/D roles: VLLM_KIMI_AKR=0 or VLLM_KIMI_AKR_EXPERTS=0
     monkeypatch.setenv("VLLM_KIMI_EXPERT_PLACEMENT", mode)
     monkeypatch.setattr(akr_switch, "on", lambda name: False)
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     seen = []
 
     def params(runner):
@@ -139,7 +144,7 @@ def test_model_hook_moves_before_anything_else(monkeypatch):
     moe = linear.KimiMoE.__new__(linear.KimiMoE)
     torch.nn.Module.__init__(moe)
     moe._akr_moe = True
-    moe.prepare_front_pair = lambda: calls.append("front")
+    monkeypatch.setattr(moe, "prepare_front_pair", lambda: calls.append("front"))
     note = lambda name: lambda *a, **k: calls.append(name)  # noqa: E731
     monkeypatch.setattr(ep, "place", lambda moes: calls.append(("place", list(moes))))
     monkeypatch.setattr(linear.sequence_parallel, "prepare_mega_local", note("mega"))
@@ -158,7 +163,7 @@ def test_off_switch_and_failure_leave_the_weights(monkeypatch):
         raise RuntimeError("no kernel")
 
     monkeypatch.setattr(akr_moe, "expert_params", boom)
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     ep.place([moe])  # logged, not raised
     monkeypatch.undo()
     monkeypatch.setenv("VLLM_KIMI_EXPERT_PLACEMENT", "0")

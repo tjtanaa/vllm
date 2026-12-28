@@ -76,7 +76,7 @@ def _rank_main(rank: int, port: int) -> None:
     dist.init_process_group(
         "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=WORLD
     )
-    torch.cuda.set_device(rank)
+    torch.accelerator.set_device_index(rank)
     dev = torch.device("cuda", rank)
     gen = torch.Generator(device=dev).manual_seed(3)
     layer = _layer(dev, gen)
@@ -102,7 +102,7 @@ def _rank_main(rank: int, port: int) -> None:
 # One card a rank: all workgroups of a launch must be resident at the same time, so two
 # processes that run the front on one card can block each other.
 @pytest.mark.skipif(
-    not _on_gfx950() or torch.cuda.device_count() < WORLD,
+    not _on_gfx950() or torch.accelerator.device_count() < WORLD,
     reason=f"needs {WORLD} gfx950 GPUs",
 )
 def test_split_front_matches_whole_front_on_every_rank():

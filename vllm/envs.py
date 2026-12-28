@@ -1483,8 +1483,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Mamba "align" mode with a KV connector: do not end prefill chunks at
     # scheduler-block (block size x DCP) boundaries when no state is kept there.
     "VLLM_MAMBA_SKIP_CONNECTOR_BLOCK_STOPS": lambda: (
-        os.getenv("VLLM_MAMBA_SKIP_CONNECTOR_BLOCK_STOPS", "0").lower()
-        in ("true", "1")
+        os.getenv("VLLM_MAMBA_SKIP_CONNECTOR_BLOCK_STOPS", "0").lower() in ("true", "1")
     ),
     # Local prefill cadence: while prefill is held, pass over waiting requests
     # that must compute, so that async KV loads behind them start in the hold

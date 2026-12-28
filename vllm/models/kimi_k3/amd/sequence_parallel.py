@@ -1100,9 +1100,7 @@ def _layer(
     shardq = None
     override_in: contextlib.AbstractContextManager
     if in_proj is not None:
-        x_all, evs = (
-            sp.ag_async(x, "x") if early is None else (early.x_all, early.evs)
-        )
+        x_all, evs = sp.ag_async(x, "x") if early is None else (early.x_all, early.evs)
         override_in = _Override(in_proj, _pipelined_input_proj(in_proj, evs, rows))
     else:
         shardq = sp_shardq.begin(sp, rows, T)

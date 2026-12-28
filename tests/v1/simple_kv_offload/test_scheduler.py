@@ -4113,7 +4113,7 @@ def test_mamba_deprioritize_eager_out_of_order_store_completions() -> None:
                 step,
                 ModelRunnerOutput(
                     req_ids=scheduled_ids,
-                req_id_to_index={r: i for i, r in enumerate(scheduled_ids)},
+                    req_id_to_index={r: i for i, r in enumerate(scheduled_ids)},
                     sampled_token_ids=sampled,
                 ),
             )

@@ -131,7 +131,12 @@ def _rs_chunk_sequences(comm, rank, world, dev, gen, tail_rows):
     k = 2
     barriers = []
     barrier = comm._barrier
-    comm._barrier = lambda b: (barriers.append(b), barrier(b))
+
+    def counted(b):
+        barriers.append(b)
+        barrier(b)
+
+    comm._barrier = counted
 
     def make(rows, valid):
         x = torch.randn(valid, 7168, device=dev, generator=gen).bfloat16()

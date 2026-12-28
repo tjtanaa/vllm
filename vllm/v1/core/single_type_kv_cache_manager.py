@@ -46,7 +46,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.request import Request, RequestStatus
 
-
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
@@ -1027,9 +1026,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             return full_hits[j]
 
         null_block = block_pool.null_block
-        empty: tuple[list[KVCacheBlock], ...] = tuple(
-            [] for _ in kv_cache_group_ids
-        )
+        empty: tuple[list[KVCacheBlock], ...] = tuple([] for _ in kv_cache_group_ids)
         for u in range(min(max_length // unit, num_units), 0, -1):
             end = u * unit
             hit_length = end - peek

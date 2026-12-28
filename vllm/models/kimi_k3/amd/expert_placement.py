@@ -177,7 +177,7 @@ class _Probe:
                     self.run(ws[i])
                 b.record()
                 marks[i].append((a, b))
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
 
         def med(m):
             return statistics.median(a.elapsed_time(b) for a, b in m) * 1e3 / _CALLS
@@ -197,13 +197,13 @@ def _mean(times: list[tuple[float, float]], which: list[int]) -> float:
 def _place(sets: list[list[torch.nn.Parameter]], probe) -> None:
     start = time.perf_counter()
     dev = sets[0][0].device
-    torch.cuda.synchronize()
-    torch.cuda.empty_cache()
+    torch.accelerator.synchronize()
+    torch.accelerator.empty_cache()
     before = probe.time([[p.data for p in s] for s in sets])
-    free0 = torch.cuda.mem_get_info(dev)[0]
+    free0 = torch.accelerator.get_memory_info(dev)[0]
     size = layer_bytes(sets[0])
     blocks = []
-    while torch.cuda.mem_get_info(dev)[0] >= RESERVE + size:
+    while torch.accelerator.get_memory_info(dev)[0] >= RESERVE + size:
         blocks.append(torch.empty(size, dtype=torch.uint8, device=dev))
         _fill(blocks[-1], sets[0])
     free = probe.time([views(b, sets[0]) for b in blocks])
@@ -211,8 +211,8 @@ def _place(sets: list[list[torch.nn.Parameter]], probe) -> None:
     moved = [i for i, j in pairs if move(sets[i], blocks[j])]
     rest = [i for i in range(len(sets)) if i not in moved]
     blocks.clear()
-    torch.cuda.synchronize()
-    torch.cuda.empty_cache()
+    torch.accelerator.synchronize()
+    torch.accelerator.empty_cache()
     after = probe.time([[p.data for p in s] for s in sets]) if pairs else before
     # The card runs 1-2% slower for some seconds after the copies: the layers that
     # did not move show that drift.
@@ -231,7 +231,7 @@ def _place(sets: list[list[torch.nn.Parameter]], probe) -> None:
         _mean(before, rest),
         _mean(after, rest),
         free0 / 2**30,
-        torch.cuda.mem_get_info(dev)[0] / 2**30,
+        torch.accelerator.get_memory_info(dev)[0] / 2**30,
         _show(free),
         _show(before),
         _show(after),
@@ -276,4 +276,4 @@ def place(moes: list) -> None:
         # A layer changes its address only after its copy was compared.
         logger.warning("Kimi-K3 expert placement: failed, skipped", exc_info=True)
     finally:
-        torch.cuda.empty_cache()
+        torch.accelerator.empty_cache()
