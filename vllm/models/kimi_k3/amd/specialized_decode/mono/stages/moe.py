@@ -89,6 +89,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
     THREADS,
     WAVES,
     k2sync,
+    light_latent,
     pair_layout,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ranks import sum_partials
@@ -969,12 +970,22 @@ def pick_tile(c, tile):
 @traced
 def load_latq4(c):
     """``load_latq`` at ``few_rows``: the producer quantized
-    (``latent_mx_out``); a thread a block's 4 words and its code, one poll batch."""
+    (``latent_mx_out``); a thread a block's 4 words and its code, one poll batch.
+
+    That batch is the whole latent, re-read by all the CTAs until its last block
+    lands. With ``plan.light_latent`` two waves first wait for the last token's
+    codes alone. The full read still checks every tag, so nothing depends on the
+    order in which the blocks land."""
     s, tid = c["S"], c["tid"]
     nblk = s * (LAT // 32)
     its = (nblk + THREADS - 1) // THREADS
     bs = [fx.min(tid + THREADS * i, nblk - 1) for i in range(its)]
     lq = c["peer"]["latq4_own"]
+    if const_expr(light_latent()):
+        cols = LAT // 32
+        if tid < cols:
+            c["poll"]([(lq, s * LAT // 8 + (s - 1) * cols + tid, 1)])
+        gpu.barrier()
     ws = [b // (LAT // 32) * (LAT // 8) + b % (LAT // 32) * 4 for b in bs]
     specs = [
         sp
