@@ -52,6 +52,7 @@ from vllm.models.kimi_k3.amd import (
     akr_kda_mixed,
     akr_kda_prefill,
     kda_in_core,
+    kda_recover,
 )
 from vllm.models.kimi_k3.amd.kda_metadata import (
     PREFILL_CONV_BLOCK_M,
@@ -274,7 +275,6 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 vllm_config.model_config.dtype,
                 self.conv1d.weight.device,
             )
-            logger.info_once("ROCm K3 uses Triton RecoverSSM commit.")
         # AITER's Gluon kernels currently require FP32 recurrent states.
         self.use_aiter_decode = (
             not self.use_recoverssm
@@ -421,6 +421,13 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         self._akr_decode = not self.use_recoverssm and akr_kda.setup(self)
         # in_proj + that launch as one, from 113 rows
         self._kda_in_core = kda_in_core.setup(self)
+        # RecoverSSM: own in_proj, one launch for the core, own state commit
+        self._kda_recover = self._akr_recoverssm and kda_recover.setup(self)
+        if self.use_recoverssm:
+            self.recoverssm_backend = "hip" if self._kda_recover else "triton"
+            logger.info_once(
+                "ROCm K3 RecoverSSM commit: %s.", self.recoverssm_backend
+            )
 
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -462,7 +469,11 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             joined = kda_in_core.step(self, hidden_states)
             if joined is not None:
                 return self.o_proj(joined.flatten(1))[0]
-        projected_qkvgfab = self.in_proj_qkvgfab(hidden_states)[0]
+        projected_qkvgfab = None
+        if self._kda_recover:
+            projected_qkvgfab = kda_recover.in_proj(self, hidden_states)
+        if projected_qkvgfab is None:
+            projected_qkvgfab = self.in_proj_qkvgfab(hidden_states)[0]
         num_tokens = projected_qkvgfab.shape[0]
 
         split_sizes = [
@@ -478,7 +489,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
 
         # akr decode: _forward computes g1 unless the fused decode kernel takes the
         # batch
-        g1 = None if self._akr_decode else self._fb_proj(f_a)
+        one_launch = self._akr_decode or self._kda_recover
+        g1 = None if one_launch else self._fb_proj(f_a)
         beta = beta.unsqueeze(0)
         g2 = rearrange(g_proj_states, "... (h d) -> ... h d", d=self.head_dim)
 
@@ -494,8 +506,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             g2=g2,
             beta=beta,
             core_attn_out=core_attn_out,
-            proj=projected_qkvgfab if self._akr_decode else None,
-            f_a=f_a if self._akr_decode else None,
+            proj=projected_qkvgfab if one_launch else None,
+            f_a=f_a if one_launch else None,
         )
         core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
         return self.o_proj(core_attn_out)[0]
@@ -553,8 +565,19 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             conv_state = conv_state.transpose(-1, -2)
 
         if g1 is None:
+            if self._kda_recover:
+                if kda_recover.core(
+                    self,
+                    proj,
+                    conv_state,
+                    recurrent_state,
+                    m,
+                    num_accepted_tokens,
+                    core_attn_out,
+                ):
+                    return
             # amd_kernels kda route: spec-only decode batch in one launch (f_b included)
-            if (
+            elif (
                 spec_sequence_masks is not None
                 and m.num_prefills == 0
                 and m.num_decodes == 0
