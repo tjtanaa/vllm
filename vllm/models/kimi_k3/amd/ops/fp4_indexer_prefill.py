@@ -3,6 +3,7 @@
 """FP4 prefill: gather compact index keys once, then score global causal rows."""
 
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 import torch
 
@@ -45,6 +46,8 @@ class FP4PrefillMetadata(DeepseekV32IndexerPrefillMetadata):
     plans: list[FP4ChunkPlan] = field(default_factory=list)
     # (own rows, per chunk: (row ids, chunk of these rows, its plan) or None)
     own: tuple | None = None
+    # `fp4_indexer_one_launch`'s geometry of the step
+    one_launch: Any = None
 
 
 def _local_key_cu(chunk, world, interleave):
@@ -614,6 +617,13 @@ def prefill_chunks(
     if own_rows is not None and (metadata.own is None or metadata.own[0] != own_rows):
         parts = [_own_chunk(c, own_rows, out.shape[1]) for c in metadata.chunks]
         metadata.own = (own_rows, parts)
+    if own_rows is None and not shared_workspace:
+        from . import fp4_indexer_one_launch as one_launch
+
+        if one_launch.serves(metadata, out) and one_launch.prefill_one_launch(
+            q, weights, cache, out, metadata, world, interleave, weight_scale
+        ):
+            return
     gathered_keys = None
     buffers = logits_buffer = None
     if shared_workspace and metadata.chunks:
