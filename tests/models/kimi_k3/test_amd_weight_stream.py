@@ -250,6 +250,20 @@ def test_small_steps_take_the_old_path(monkeypatch):
     sq.end()
 
 
+@pytest.mark.parametrize("least, on", [("0", False), ("1900", True), ("2049", False)])
+def test_gate_up_is_streamed_in_long_steps_only(monkeypatch, least, on):
+    s = object.__new__(ws.WeightStream)
+    w = torch.zeros(1)
+    s._by_weight, s._gate, s.pulls = {}, {id(w): "whole"}, {}
+    s._ptrs, s._ev, s.words, s.world = [(w, w.data_ptr())], {}, None, 8
+    monkeypatch.setattr(ws, "_add_word", {(1,): lambda *a, **k: None})
+    monkeypatch.setenv("VLLM_K3_SP_GATE_STREAM_MIN_ROWS", least)
+    s.begin_step(16384)
+    assert (s.gate(w) == "whole") is on
+    s.begin_step(14080)
+    assert s.gate(w) is None
+
+
 def test_a_moved_weight_is_refused():
     s, w = object.__new__(ws.WeightStream), torch.zeros(1)
     s._ptrs = [(w, w.data_ptr() + 64)]

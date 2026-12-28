@@ -14,7 +14,9 @@ layer i start, the pulls that belong beside them; ``wait(i + 1)`` at the start
 of the next layer orders all of them before its first use. "proj" weights
 (o_proj of KDA layers, MoE tail) are pulled in the layer before their use into
 two alternating buffer sets. "dsa" weights (ShardQ) are pulled in pieces over
-all layers since the last sparse layer into one buffer set.
+all layers since the last sparse layer into one buffer set. "gate" weights (the
+shared experts' gate_up_proj) are pulled first in their own layer, into one
+buffer: they are used behind its experts, when the side stream is past them.
 
 Two things have hung or can hang the GPUs, and each has a guard here:
   1. Creating shared mappings inside a CUDA graph capture (__init__ raises).
@@ -365,6 +367,7 @@ class WeightStream:
         dev: torch.device,
         proj: dict[int, list[Shard]],
         dsa: dict[int, list[Shard]],
+        gate: dict[int, list[Shard]] | None = None,
     ):
         if _capturing():
             raise RuntimeError(
@@ -374,6 +377,7 @@ class WeightStream:
         self.side, self.rank, self.world, self.dev = side, rank, tp.world_size, dev
         all_ = {("proj", u, s.name): s for u, v in proj.items() for s in v}
         all_ |= {("dsa", u, s.name): s for u, v in dsa.items() for s in v}
+        all_ |= {("gate", u, s.name): s for u, v in (gate or {}).items() for s in v}
         for key, s in all_.items():
             w = s.weight
             assert w.dtype == torch.bfloat16 and w.is_contiguous(), key
@@ -391,13 +395,16 @@ class WeightStream:
                 for u, v in d.items()
             }
 
-        self.pulls: dict[int, list[Pull]] = {}
+        self.pulls: dict[int, list[Pull]] = {
+            u: [Pull(u, u, "gate", s.name, 0, s.weight.shape[0]) for s in v]
+            for u, v in (gate or {}).items()
+        }
         for p in plan_pulls(shapes(proj), shapes(dsa)):
             self.pulls.setdefault(p.slot, []).append(p)
         self.bufs: dict[tuple, torch.Tensor] = {}
         self.whole: dict[tuple, torch.Tensor] = {}
         for (kind, u, name), s in all_.items():
-            # proj: layers u and u - 1 are alive together; dsa: one set.
+            # proj: layers u and u - 1 are alive together; dsa, gate: one set.
             b = (kind, name, u % 2 if kind == "proj" else 0)
             R, K = s.weight.shape
             shape = (R * self.world, K) if s.dim == 0 else (R, K * self.world)
@@ -409,8 +416,11 @@ class WeightStream:
         self._by_weight = {
             id(s.weight): self.whole[k] for k, s in all_.items() if k[0] == "proj"
         }
+        self._gate = {
+            id(s.weight): self.whole[k] for k, s in all_.items() if k[0] == "gate"
+        }
         self._dsa_layer = {id(v[0].weight): u for u, v in dsa.items()}
-        self.on = self.on_dsa = False
+        self.on = self.on_dsa = self.on_gate = False
         self._ev: dict[int, tuple] = {}
         self.words = torch.zeros(4, dtype=torch.int32).pin_memory()
         main = torch.cuda.current_stream()
@@ -428,7 +438,7 @@ class WeightStream:
         )
 
     def slot_bytes(self, slot: int) -> int:
-        """Bytes a link carries beside layer `slot` with both kinds on."""
+        """Bytes a link carries beside layer `slot` with all kinds on."""
         return sum(
             2 * p.rows * self.shards[p.kind, p.layer, p.name].weight.shape[1]
             for p in self.pulls.get(slot, ())
@@ -445,6 +455,7 @@ class WeightStream:
         own = rows // self.world
         self.on = own >= envs.VLLM_K3_SP_PROJ_STREAM_MIN_ROWS
         self.on_dsa = own >= envs.VLLM_K3_SP_DSA_STREAM_MIN_ROWS
+        self.on_gate = 0 < envs.VLLM_K3_SP_GATE_STREAM_MIN_ROWS <= own
         self._ev.clear()
         _add_word[(1,)](self.words, _Watchdog.BEGUN, num_warps=1)
 
@@ -455,6 +466,11 @@ class WeightStream:
         """The whole of a "proj" weight, valid in its own layer. None: this step
         or this weight takes the path without row projections."""
         return self._by_weight.get(id(weight)) if self.on else None
+
+    def gate(self, weight: torch.Tensor) -> torch.Tensor | None:
+        """The whole of a "gate" weight, valid once this layer's pulls are over
+        and until the next layer's start. None: this step or weight has none."""
+        return self._gate.get(id(weight)) if self.on_gate else None
 
     def dsa(self, own: list[Shard]) -> dict | None:
         """ShardQ's whole weights of the sparse layer with these shards, as views
@@ -473,11 +489,8 @@ class WeightStream:
         """Issue the pulls of slot i. Call before the experts of layer i start,
         when everything of layer i that reads streamed attention weights and all
         work of layer i - 1 has been issued."""
-        pulls = [
-            p
-            for p in self.pulls.get(i, ())
-            if (self.on if p.kind == "proj" else self.on_dsa)
-        ]
+        on = {"proj": self.on, "dsa": self.on_dsa, "gate": self.on_gate}
+        pulls = [p for p in self.pulls.get(i, ()) if on[p.kind]]
         if not pulls:
             return
         self.side.wait_stream(torch.cuda.current_stream())

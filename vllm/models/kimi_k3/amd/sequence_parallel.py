@@ -297,6 +297,7 @@ def _weight_stream(sp: _SPState, model) -> WeightStream | None:
         return None
     proj: dict[int, list[Shard]] = {}
     dsa: dict[int, list[Shard]] = {}
+    gate: dict[int, list[Shard]] = {}
     for i, layer in enumerate(model.layers[model.start_layer : model.end_layer]):
         if i == 0:
             continue  # nothing runs before it: the path without whole weights
@@ -324,11 +325,19 @@ def _weight_stream(sp: _SPState, model) -> WeightStream | None:
                     Shard("down", down.weight, 1),
                     Shard("up", tail.up_proj.weight, 0),
                 ]
+        if (
+            envs.VLLM_K3_SP_GATE_STREAM_MIN_ROWS > 0
+            and getattr(getattr(moe, "experts", None), "_k3_sp_kept_tail", None)
+            is not None
+            and _plain_bf16(moe.shared_experts.gate_up_proj)
+        ):
+            weight = moe.shared_experts.gate_up_proj.weight
+            gate[i] = [Shard("gate_up", weight, 0)]
         if shards:
             proj[i] = shards
-    if not proj and not dsa:
+    if not proj and not dsa and not gate:
         return None
-    return WeightStream(sp.side, sp.tp, sp.rank, sp.dev, proj, dsa)
+    return WeightStream(sp.side, sp.tp, sp.rank, sp.dev, proj, dsa, gate)
 
 
 def _keep_tails(sp: _SPState, model) -> None:
@@ -791,7 +800,13 @@ def _moe(
         x, ev_x = sp.ag_async(y, "x")
         keep: tuple = ()
     else:
-        lat, x, ev_x, keep = _gathered_routed_latent(sp, runner, y, topk_w, topk_ids, T)
+        gate = _streamed_gate_up(sp, moe)
+        lat, x, ev_x, keep = _gathered_routed_latent(
+            sp, runner, y, topk_w, topk_ids, T, gather_x=gate is None
+        )
+        if gate is not None:
+            whole = runner._k3_sp_kept_tail
+            return _moe_tail_own(sp, moe, runner, lat, y, keep, rows, gate, whole, main)
     return _moe_tail(sp, moe, runner, lat, x, ev_x, keep, rows, H, T, main)
 
 
@@ -822,11 +837,14 @@ def _unpack(gathered: torch.Tensor, L: int, k: int) -> list[torch.Tensor]:
     return parts
 
 
-def _gathered_routed_latent(sp: _SPState, runner, y, topk_w, topk_ids, T: int):
+def _gathered_routed_latent(
+    sp: _SPState, runner, y, topk_w, topk_ids, T: int, gather_x: bool = True
+):
     """The TP routed experts on all tokens: the routed input projection on own
     rows, one all-gather of the MXFP4 latent, its scales and the routing, then
     the layer's modular kernel. Returns the latent partial, the shared experts'
-    gathered input with its events, and buffers to keep alive."""
+    gathered input with its events (None without gather_x), and buffers to keep
+    alive."""
     from aiter import dtypes
     from aiter.ops.quant import per_1x32_mx_quant_hip
 
@@ -849,7 +867,7 @@ def _gathered_routed_latent(sp: _SPState, runner, y, topk_w, topk_ids, T: int):
         gathered, keep = _ag_packed(sp, fields, L, k)
     # The shared experts' input, gathered beside the routed experts, and then the
     # next layers' streamed weights.
-    x, ev_x = sp.ag_async(y, "x")
+    x, ev_x = sp.ag_async(y, "x") if gather_x else (None, None)
     _pull_ahead(sp)
     if not one:
         parts = _unpack(gathered, L, k)
@@ -1073,6 +1091,44 @@ def _moe_tail_kept(
     out = torch.mm(torch.cat([own[0], normed], dim=1), whole.t())
     # Read on the side stream; the waits above ordered those reads.
     del keep, x, lat, act
+    return out
+
+
+def _streamed_gate_up(sp: _SPState, moe) -> torch.Tensor | None:
+    """The shared experts' whole gate_up_proj, rank by rank [gate_r; up_r], if this
+    step streams it (VLLM_K3_SP_GATE_STREAM_MIN_ROWS)."""
+    if sp.stream is None or getattr(moe.experts, "_k3_sp_kept_tail", None) is None:
+        return None
+    return sp.stream.gate(moe.shared_experts.gate_up_proj.weight)
+
+
+def _moe_tail_own(
+    sp: _SPState, moe, runner, lat, y, keep, rows: int, gate, whole, main
+) -> torch.Tensor:
+    """_moe_tail_kept with the whole gate_up_proj too: the shared experts take this
+    rank's own rows y [R, H], and only the latent crosses the links."""
+    R, N = rows // sp.world, lat.shape[1]
+    lat_own = torch.empty(R, N, dtype=torch.bfloat16, device=sp.dev)
+    # Behind the pulls on the side stream, so `gate` is complete after it, too.
+    main.wait_event(
+        sp.on_side(lambda: sp.comm.rs_enter("p", rows * N, (R, _CHUNKS, N)))
+    )
+
+    def latent_rs(lat=lat):
+        for j in range(_CHUNKS):
+            part = lat[sp.chunk(j, rows)]
+            sp.comm.rs_chunk(part, "p", _CTAS_COLS, j, _CHUNKS, R, lat_own)
+
+    ev_lat = sp.on_side(latent_rs)
+    # [R, world, gate_r | up_r]: the activation halves its last dimension, and
+    # its output is in the column order of the kept down_proj.
+    both = torch.mm(y, gate.t()).view(R * sp.world, -1)
+    act = moe.shared_experts.act_fn(both).view(R, -1)
+    main.wait_event(ev_lat)
+    normed = runner.routed_output_transform.norm(lat_own)
+    out = torch.mm(torch.cat([act, normed], dim=1), whole.t())
+    # Read on the side stream; the wait above ordered those reads.
+    del keep, lat
     return out
 
 

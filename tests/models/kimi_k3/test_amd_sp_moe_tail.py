@@ -162,3 +162,45 @@ def test_kept_tail_matches_reference(monkeypatch):
     assert out.shape == (R, HIDDEN)
     assert (out.double() - want).norm() / want.norm() < 5e-3
     assert calls == ["enter", "latent", "latent", "cols", "cols"]
+
+
+def test_own_tail_matches_the_exchanged_one():
+    """With the whole gate_up_proj the shared experts take own rows: the same
+    activation, in the column order of the kept down_proj, without an exchange."""
+    from vllm.models.kimi_k3.amd import sequence_parallel as S
+
+    inter, R = 128, ROWS // WORLD
+
+    def rand(*shape):
+        return torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+
+    def act_fn(x):
+        gate, up = x.chunk(2, dim=-1)
+        return torch.tanh(gate) * up
+
+    # Rank r holds [gate_r; up_r].
+    gate_up, whole = (
+        rand(WORLD * 2 * inter, HIDDEN),
+        rand(HIDDEN, WORLD * inter + LATENT),
+    )
+    y, own_lat = rand(R, HIDDEN), rand(R, LATENT)
+    calls = []
+
+    def rs_chunk(part, name, ctas, j, k, rows, out):
+        calls.append("latent")
+        out[j * R // k : (j + 1) * R // k] = own_lat[j * R // k : (j + 1) * R // k]
+
+    sp = _FakeSP(None)
+    sp.comm = SimpleNamespace(
+        rs_enter=lambda *a: calls.append("enter"), rs_chunk=rs_chunk
+    )
+    runner = SimpleNamespace(routed_output_transform=SimpleNamespace(norm=lambda x: x))
+    moe = SimpleNamespace(experts=runner, shared_experts=SimpleNamespace(act_fn=act_fn))
+    main = torch.cuda.current_stream()
+    lat = rand(VALID, LATENT)
+    out = S._moe_tail_own(sp, moe, runner, lat, y, (), ROWS, gate_up, whole, main)
+    ranks = [act_fn(y.float() @ w.float().t()) for w in gate_up.chunk(WORLD)]
+    want = torch.cat([*ranks, own_lat.float()], 1) @ whole.float().t()
+    assert out.shape == (R, HIDDEN)
+    assert (out.float() - want).norm() / want.norm() < 1e-2
+    assert calls == ["enter", "latent", "latent"]

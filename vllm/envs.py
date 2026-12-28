@@ -251,6 +251,7 @@ if TYPE_CHECKING:
     VLLM_K3_MLA_ROW_COUNTS: bool = True
     VLLM_K3_SP_DSA_STREAM_MIN_ROWS: int = 624
     VLLM_K3_SP_PROJ_STREAM_MIN_ROWS: int = 1024
+    VLLM_K3_SP_GATE_STREAM_MIN_ROWS: int = 0
     VLLM_ROCM_K31_MEGA_MOE_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS: int = 1024
@@ -1973,6 +1974,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # VLLM_K3_SP_KEEP_TAIL=0).
     "VLLM_K3_SP_PROJ_STREAM_MIN_ROWS": lambda: int(
         os.getenv("VLLM_K3_SP_PROJ_STREAM_MIN_ROWS", "1024")
+    ),
+    # Padded rows a rank from which the shared experts' whole gate_up_proj is
+    # streamed too, beside the routed experts of its own layer (0: never). Needs
+    # VLLM_K3_SP_KEEP_TAIL=1. The shared experts then run on own rows: no gather of
+    # their input, no column exchange. 22 MB more a link at TP8, which the experts
+    # hide only in long steps: 1760 is the step of 14080 tokens of 8 GPUs.
+    "VLLM_K3_SP_GATE_STREAM_MIN_ROWS": lambda: int(
+        os.getenv("VLLM_K3_SP_GATE_STREAM_MIN_ROWS", "0")
     ),
     "VLLM_K3_SP_PREFILL_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_K3_SP_PREFILL_MIN_TOKENS", "4096")
