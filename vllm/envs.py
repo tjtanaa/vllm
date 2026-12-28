@@ -155,6 +155,7 @@ if TYPE_CHECKING:
     VLLM_SWA_FINE_GRAINED_PREFIX_HITS_LOG: bool = False
     VLLM_PREFILL_CADENCE_NO_ESCAPE: bool = False
     VLLM_PREFILL_ADMISSION_SHARE: float = 0.0
+    VLLM_PREFILL_HOLD_LOAD_AHEAD: bool = False
     VLLM_ROCM_USE_AITER_LINEAR: bool = True
     VLLM_ROCM_USE_AITER_LINEAR_HIPBMM: bool = False
     VLLM_ROCM_USE_AITER_MOE: bool = True
@@ -1463,6 +1464,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 disables it (default).
     "VLLM_PREFILL_ADMISSION_SHARE": lambda: float(
         os.getenv("VLLM_PREFILL_ADMISSION_SHARE", "0")
+    ),
+    # Local prefill cadence: while prefill is held, pass over waiting requests
+    # that must compute, so that async KV loads behind them start in the hold
+    # and not at the next release step.
+    "VLLM_PREFILL_HOLD_LOAD_AHEAD": lambda: (
+        os.getenv("VLLM_PREFILL_HOLD_LOAD_AHEAD", "0").lower() in ("true", "1")
     ),
     # use aiter linear op if aiter ops are enabled
     # The following list of related ops

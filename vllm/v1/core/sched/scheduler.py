@@ -90,6 +90,10 @@ from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
 
+# KV usage from which VLLM_PREFILL_HOLD_LOAD_AHEAD starts no early load: a load
+# holds its blocks until the release step.
+LOAD_AHEAD_MAX_KV_USAGE = 0.85
+
 
 class Scheduler(SchedulerInterface):
     # Cross-DP prefill hold; replaces `throttle_prefills` when set. A class
@@ -464,6 +468,10 @@ class Scheduler(SchedulerInterface):
         # VLLM_PREFILL_CADENCE_NO_ESCAPE: keep the hold when the waiting queue
         # does not drain (see the local cadence gate in schedule()).
         self.prefill_cadence_no_escape = envs.VLLM_PREFILL_CADENCE_NO_ESCAPE
+        self.prefill_hold_load_ahead = envs.VLLM_PREFILL_HOLD_LOAD_AHEAD
+        # Requests found to need compute in the current hold; not looked up again
+        # until the next prefill.
+        self._held_prefill_ids: set[str] = set()
         # Share of a step kept for the waiting queue when the
         # shortest-prefill-first admission reserve is empty.
         self.prefill_admission_share = min(
@@ -903,6 +911,7 @@ class Scheduler(SchedulerInterface):
         # VLLM_PREFILL_CADENCE_NO_ESCAPE=1 keeps the hold anyway (opt-in): when
         # max-num-seqs caps admissions the queue never drains, so the escape
         # would otherwise disable the cadence for the whole run.
+        load_ahead = False
         if (
             not defer_prefills
             and self.local_prefill_interval > 1
@@ -915,6 +924,9 @@ class Scheduler(SchedulerInterface):
             and any(not r.is_prefill_chunk for r in self.running)
         ):
             defer_prefills = True
+            load_ahead = self.prefill_hold_load_ahead and self.connector is not None
+        if not load_ahead:
+            self._held_prefill_ids.clear()
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -1248,6 +1260,16 @@ class Scheduler(SchedulerInterface):
                 else:
                     step_skipped_waiting.appendleft(request_to_skip)
 
+            def pass_over(from_queue: RequestQueue) -> None:
+                # Like skip_request, but the request is not blocked: it still
+                # counts as waiting for prefill capacity.
+                request = from_queue.pop_request()
+                self._held_prefill_ids.add(request.request_id)
+                if self._holds_kv_blocks(request):
+                    step_skipped_kv_holding.appendleft(request)
+                else:
+                    step_skipped_waiting.appendleft(request)
+
             while token_budget > 0:
                 # Requests holding KV blocks are always drained first, and are
                 # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
@@ -1275,6 +1297,12 @@ class Scheduler(SchedulerInterface):
                     # could resample a position that output later delivers.
                     # It drains within the pipeline depth.
                     skip_request(request_queue)
+                    continue
+
+                if load_ahead and request_id in self._held_prefill_ids:
+                    if self.kv_cache_manager.usage >= LOAD_AHEAD_MAX_KV_USAGE:
+                        break
+                    pass_over(request_queue)
                     continue
 
                 # Check that adding the request still respects the max_loras constraint.
@@ -1514,6 +1542,13 @@ class Scheduler(SchedulerInterface):
                 ):
                     # DP prefill balancing: defer this step's local prefill
                     # compute to a cadence-aligned step.
+                    if (
+                        load_ahead
+                        and self.kv_cache_manager.usage < LOAD_AHEAD_MAX_KV_USAGE
+                    ):
+                        # Requests behind it may only need a KV load.
+                        pass_over(request_queue)
+                        continue
                     break
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
