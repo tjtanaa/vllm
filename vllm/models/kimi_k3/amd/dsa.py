@@ -1477,9 +1477,13 @@ class KimiK3DSAMultiStreamMLAWrapper(MultiHeadLatentAttentionWrapper):
         elif self.akr_qg:
             # before the indexer op: its aux-stream score gather waits for this one
             q, q_token = torch.ops.vllm.kimi_dsa_ms_q(q_c, token, name)
-        gate = torch.ops.vllm.kimi_dsa_ms_indexer(
-            hidden_states, q_c, token, name, idx_w, q_token
-        )
+        if shardq:
+            # The attention op applies the gate of its own rows.
+            self.indexer(hidden_states, q_c)
+        else:
+            gate = torch.ops.vllm.kimi_dsa_ms_indexer(
+                hidden_states, q_c, token, name, idx_w, q_token
+            )
         self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
         q_dcp_replicated = None
         if not shardq and not self.akr_qg:
