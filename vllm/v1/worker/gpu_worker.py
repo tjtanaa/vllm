@@ -1154,6 +1154,11 @@ class Worker(WorkerBase):
         # compilations that would cause latency spikes during inference.
         self._maybe_activate_jit_monitor()
 
+        if self.use_v2_model_runner:
+            from vllm.v1.worker.gpu.model_runner import check_free_memory_after_warmup
+
+            check_free_memory_after_warmup()
+
         # Freeze the worker heap so the GC won't scan static objects
         # (model weights, KV caches, CUDA graphs) during inference.
         freeze_gc_heap()
