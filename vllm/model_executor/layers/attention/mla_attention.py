@@ -1204,7 +1204,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     (fp8_attention and self.impl.supports_quant_query_input)
                     or (
                         current_platform.is_rocm()
-                        and qrep_decode
                         and self.impl.is_sparse
                         and self.kv_cache_dtype == "fp8_ds_mla"
                     )
