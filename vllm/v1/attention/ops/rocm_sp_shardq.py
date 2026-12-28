@@ -29,6 +29,7 @@ _cap: dict | None = None
 _rt: dict | None = None
 _stash: dict[int, dict] = {}
 _weights: dict[int, dict] = {}
+_kept: dict[int, dict] = {}
 # A layer call registered for a dropped graph would still answer own_topk_rows:
 # if the new code no longer takes ShardQ, the top-k of the other rows is missing.
 BreakableCUDAGraphWrapper.on_clear_all.append(_stash.clear)
@@ -42,12 +43,16 @@ def _capturing() -> bool:
 
 def begin(sp, rows: int, T: int) -> dict | None:
     """Open a sequence-parallel DSA layer call (rows padded rows, T tokens)."""
+    from vllm.models.kimi_k3.amd.ops import sp_dsa_split_tail
+
     global _cap
     _cap = None
     stream = getattr(sp, "stream", None)
-    # A step too small for streamed weights takes the path without ShardQ. The
-    # choice depends on `rows` only, so every step of a graph size makes the same.
-    if envs.VLLM_K3_SP_SHARDQ and (stream is None or stream.on_dsa):
+    # A step too small for streamed weights uses the kept ones, or takes the path
+    # without ShardQ. The choice depends on `rows` only, so every step of a graph
+    # size makes the same.
+    split = sp_dsa_split_tail.wanted(sp)
+    if envs.VLLM_K3_SP_SHARDQ and (stream is None or stream.on_dsa or split):
         _cap = dict(
             sp=sp,
             rows=rows,
@@ -57,6 +62,7 @@ def begin(sp, rows: int, T: int) -> dict | None:
             sl=[(s.start, s.stop) for s in sp.own_rows(rows)],
             st=None,
             own=None,
+            split=split,
         )
     return _cap
 
@@ -87,16 +93,37 @@ def shards(layer) -> list | None:
         or any(getattr(m, "bias", None) is not None for m in (qb, og, gp))
     ):
         return None
-    return [
+    big = [Shard("g", gp.weight, 0), Shard("o", og.weight, 1)]
+    if id(layer) in _kept:
+        return big
+    return big + [
         Shard("q", qb.weight, 0),
-        Shard("g", gp.weight, 0),
-        Shard("o", og.weight, 1),
         Shard("uk", uk.contiguous().flatten(0, 1), 0, (-1, *uk.shape[1:])),
         Shard("uv", uv.contiguous().flatten(0, 1), 0, (-1, *uv.shape[1:])),
     ]
 
 
+def keep_small(layer, sp) -> int:
+    """Gather and keep q_b_proj, W_UK and W_UV of a layer; returns the bytes.
+    Collective."""
+    if shards(layer) is None:
+        return 0
+    ml, ag = layer.mla_attn, sp.tp.all_gather
+    w = dict(
+        q_t=ag(layer.q_b_proj.weight.detach().contiguous(), dim=0).t().contiguous(),
+        uk=ag(ml.W_UK_T.detach().contiguous(), dim=0),
+        uv=ag(ml.W_UV.detach().contiguous(), dim=0),
+    )
+    size = sum(x.numel() * x.element_size() for x in w.values())
+    og = layer.o_proj.weight
+    w["out"] = og.new_zeros(sp.max_rows // sp.world, og.shape[0])
+    _kept[id(layer)] = w
+    return size
+
+
 def _full_weights(layer, sp) -> dict | None:
+    if _cap is not None and _cap["split"]:
+        return _kept.get(id(layer))
     w = _weights.get(id(layer))
     if w is not None:
         return w or None
@@ -111,14 +138,17 @@ def _full_weights(layer, sp) -> dict | None:
         if whole is None:
             _weights[id(layer)] = {}
             return None
-        w = {f"{n}_t": whole[n].t() for n in ("q", "g", "o")}
-        w.update(uk=whole["uk"], uv=whole["uv"])
-        w["out"] = torch.zeros(
-            sp.max_rows // sp.world,
-            w["o_t"].shape[1],
-            dtype=w["o_t"].dtype,
-            device=w["o_t"].device,
-        )
+        w = {f"{n}_t": whole[n].t() for n in ("q", "g", "o") if n in whole}
+        if (kept := _kept.get(id(layer))) is not None:
+            w.update(kept)
+        else:
+            w.update(uk=whole["uk"], uv=whole["uv"])
+            w["out"] = torch.zeros(
+                sp.max_rows // sp.world,
+                w["o_t"].shape[1],
+                dtype=w["o_t"].dtype,
+                device=w["o_t"].device,
+            )
         _weights[id(layer)] = w
         return w
     from vllm.distributed import get_tp_group
@@ -204,6 +234,7 @@ def capture(layer, x: torch.Tensor, q_c: torch.Tensor):
         cr=c["cr"],
         sl=c["sl"],
         own=c["own"],
+        split=c["split"],
         eager=not _capturing(),
     )
     if st["eager"]:
@@ -316,7 +347,9 @@ def enter(ml, q: torch.Tensor, md, q_rep, quant_key) -> torch.Tensor:
         qa = torch.empty(n, heads, L + Rp, dtype=qf.dtype, device=q.device)
         torch.bmm(qf[..., :P].transpose(0, 1), w["uk"], out=qa[..., :L].transpose(0, 1))
         qa[..., L:] = qf[..., P:]
-        r.update(q=qa, gate=torch.mm(st["x"].index_select(0, oi), w["g_t"]))
+        r["q"] = qa
+        if not st["split"]:
+            r["gate"] = torch.mm(st["x"].index_select(0, oi), w["g_t"])
     r.update(sl=sl, oi=oi, n=n)
     _rt = r
     logger.info_once(
@@ -335,6 +368,10 @@ def attend(impl, gathered: torch.Tensor, idx: torch.Tensor, md, layer) -> bool:
 
     st, n = r["st"], r["n"]
     r["done"] = True
+    if st["split"]:
+        from vllm.models.kimi_k3.amd.ops import sp_dsa_split_tail
+
+        sp_dsa_split_tail.gather_input(st)
     if not n:
         return True
     w, q, dev = st["w"], r["q"], gathered.device
@@ -378,6 +415,9 @@ def attend(impl, gathered: torch.Tensor, idx: torch.Tensor, md, layer) -> bool:
         )
     v = torch.empty(n, heads, w["uv"].shape[2], dtype=o.dtype, device=dev)
     torch.bmm(o.transpose(0, 1), w["uv"], out=v.transpose(0, 1))
+    if st["split"]:
+        r["q"], r["v"] = None, v.view(n, -1)
+        return True
     from vllm.model_executor.layers.mla import mla_output_gate
 
     fin = torch.mm(mla_output_gate(v.view(n, -1), r["gate"], True), w["o_t"])
@@ -408,6 +448,11 @@ def leave(ml, output: torch.Tensor) -> None:
         return
     if not r["done"]:
         raise RuntimeError("SP ShardQ: the KV-gather prefill path was not taken")
+    if st["split"]:
+        from vllm.models.kimi_k3.amd.ops import sp_dsa_split_tail
+
+        sp_dsa_split_tail.finish(st, r, r.pop("v", None), output)
+        return
     nd = r["nd"]
     if nd:
         from vllm.distributed import get_tp_group

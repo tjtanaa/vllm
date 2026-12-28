@@ -357,6 +357,28 @@ def _keep_tails(sp: _SPState, model) -> None:
     )
 
 
+def _keep_dsa(sp: _SPState, model) -> None:
+    """VLLM_K3_SP_KEEP_DSA: gather the small whole weights of ShardQ once, see
+    ops/sp_dsa_split_tail.py. Collective, in the first (eager) forward."""
+    from vllm.models.kimi_k3.amd import linear as lin
+
+    if not (envs.VLLM_K3_SP_KEEP_DSA and envs.VLLM_K3_SP_SHARDQ):
+        return
+    sizes = [
+        sp_shardq.keep_small(layer.self_attn.mla_attn, sp)
+        for layer in model.layers[model.start_layer : model.end_layer]
+        if not isinstance(layer.self_attn, lin.KimiK3DeltaAttention)
+    ]
+    logger.info(
+        "Kimi-K3 sequence-parallel prefill: q_b_proj, W_UK and W_UV kept whole for "
+        "%d of %d DSA layers, %.2f GiB, %d ranks.",
+        sum(x > 0 for x in sizes),
+        len(sizes),
+        sum(sizes) / 2**30,
+        sp.world,
+    )
+
+
 def _whole_weight(sp: _SPState, linear) -> torch.Tensor | None:
     """The whole BF16 weight of a row-parallel linear: streamed, or gathered once
     by the first (eager) forward, so the KV cache is sized with it. None: not
@@ -1144,6 +1166,7 @@ def forward(
         mnbt = get_current_vllm_config().scheduler_config.max_num_batched_tokens
         _state = _SPState(cdiv(max(mnbt, rows), _ROW_ALIGN) * _ROW_ALIGN)
         _keep_tails(_state, model)
+        _keep_dsa(_state, model)
         _state.stream = _weight_stream(_state, model)
     sp = _state
     sp.comm.begin_forward()

@@ -246,6 +246,7 @@ if TYPE_CHECKING:
     VLLM_K3_SP_ROW_PROJ: int = 0
     VLLM_K3_SP_WEIGHT_STREAM: bool = True
     VLLM_K3_SP_KEEP_TAIL: bool = False
+    VLLM_K3_SP_KEEP_DSA: bool = False
     VLLM_K3_SP_DSA_STREAM_MIN_ROWS: int = 896
     VLLM_ROCM_K31_MEGA_MOE_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR: int = 0
@@ -1940,6 +1941,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rows, also those too small for the stream. Independent of bit 1 of
     # VLLM_K3_SP_ROW_PROJ.
     "VLLM_K3_SP_KEEP_TAIL": lambda: bool(int(os.getenv("VLLM_K3_SP_KEEP_TAIL", "0"))),
+    # Keep q_b_proj, W_UK and W_UV of the DSA layers whole on every GPU (about 2 GB
+    # on Kimi-K3.1). Sequence-parallel steps too small for ShardQ's weight stream
+    # then attend own rows with all heads too, and larger ones stream less.
+    "VLLM_K3_SP_KEEP_DSA": lambda: bool(int(os.getenv("VLLM_K3_SP_KEEP_DSA", "0"))),
     # Padded rows a rank from which ShardQ's weights are streamed (the o_proj and
     # tail weights: 1024).
     "VLLM_K3_SP_DSA_STREAM_MIN_ROWS": lambda: int(
