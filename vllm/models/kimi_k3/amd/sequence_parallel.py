@@ -259,9 +259,10 @@ def _plain_bf16(linear) -> bool:
     )
 
 
-def _weight_stream(sp: _SPState, model) -> WeightStream | None:
+def _weight_stream(sp: _SPState, model, own_attn: bool) -> WeightStream | None:
     """Streams the whole weights of the row projections and of ShardQ. None if
-    neither is on, or the stream is off: they are then gathered and kept."""
+    neither is on, or the stream is off: they are then gathered and kept.
+    own_attn: o_proj is pulled in its own attention, not in the layer before."""
     from vllm.models.kimi_k3.amd import linear as lin
     from vllm.models.kimi_k3.amd.mega_moe import mega_moe_method
 
@@ -270,13 +271,18 @@ def _weight_stream(sp: _SPState, model) -> WeightStream | None:
         return None
     proj: dict[int, list[Shard]] = {}
     dsa: dict[int, list[Shard]] = {}
+    own_: dict[int, list[Shard]] = {}
     for i, layer in enumerate(model.layers[model.start_layer : model.end_layer]):
         if i == 0:
             continue  # nothing runs before it: the path without whole weights
         attn, moe, shards = layer.self_attn, layer.mlp, []
         if isinstance(attn, lin.KimiK3DeltaAttention):
             if bits & 2 and _plain_bf16(attn.o_proj):
-                shards.append(Shard("o_proj", attn.o_proj.weight, 1))
+                o_proj = Shard("o_proj", attn.o_proj.weight, 1)
+                if own_attn:
+                    own_[i] = [o_proj]
+                else:
+                    shards.append(o_proj)
         elif envs.VLLM_K3_SP_SHARDQ:
             own = sp_shardq.shards(attn.mla_attn)
             if own is not None:
@@ -295,9 +301,9 @@ def _weight_stream(sp: _SPState, model) -> WeightStream | None:
                 ]
         if shards:
             proj[i] = shards
-    if not proj and not dsa:
+    if not proj and not dsa and not own_:
         return None
-    return WeightStream(sp.side, sp.tp, sp.rank, sp.dev, proj, dsa)
+    return WeightStream(sp.side, sp.tp, sp.rank, sp.dev, proj, dsa, own_)
 
 
 def _whole_weight(sp: _SPState, linear) -> torch.Tensor | None:
@@ -349,19 +355,23 @@ def _o_proj_rs(sp: _SPState, o_proj, rows: int, result: list):
     return forward
 
 
-def _pipelined_input_proj(linear, evs, rows: int):
+def _pipelined_input_proj(sp: _SPState, linear, evs, rows: int):
     """Forward of the attention's first projection, consuming its all-gathered
-    input chunk by chunk as the chunks land (unquantized weights only)."""
+    input chunk by chunk as the chunks land (unquantized weights only). The whole
+    o_proj is streamed beside these GEMMs, behind the last chunk."""
 
     def forward(x):
         T = x.shape[0]
         out = torch.empty(T, linear.weight.shape[0], dtype=x.dtype, device=x.device)
         main = torch.cuda.current_stream()
         C = rows // _CHUNKS
+        ev_o = sp.stream.beside_input(sp.layer) if sp.stream is not None else None
         for j, ev in enumerate(evs):
             main.wait_event(ev)
             r = slice(min(j * C, T), min((j + 1) * C, T))
             torch.mm(x[r], linear.weight.t(), out=out[r])
+        if ev_o is not None:
+            main.wait_event(ev_o)
         return (out, None) if linear.return_bias else out
 
     return forward
@@ -913,8 +923,10 @@ def _layer(
     override_in: contextlib.AbstractContextManager
     if in_proj is not None:
         x_all, evs = sp.ag_async(x, "x")
-        override_in = _Override(in_proj, _pipelined_input_proj(in_proj, evs, rows))
+        override_in = _Override(in_proj, _pipelined_input_proj(sp, in_proj, evs, rows))
     else:
+        if sp.stream is not None and (ev := sp.stream.beside_input(sp.layer)):
+            torch.cuda.current_stream().wait_event(ev)
         shardq = sp_shardq.begin(sp, rows, T)
         own = None
         if shardq is not None and not isinstance(x, QuantizedActivation):
@@ -1043,7 +1055,7 @@ def forward(
         # be eager (the profile run's max-size batch), never under capture.
         mnbt = get_current_vllm_config().scheduler_config.max_num_batched_tokens
         _state = _SPState(cdiv(max(mnbt, rows), _ROW_ALIGN) * _ROW_ALIGN)
-        _state.stream = _weight_stream(_state, model)
+        _state.stream = _weight_stream(_state, model, envs.VLLM_K3_SP_STREAM_OWN_ATTN)
     sp = _state
     sp.comm.begin_forward()
     if sp.stream is not None:

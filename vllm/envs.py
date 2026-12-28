@@ -244,6 +244,7 @@ if TYPE_CHECKING:
     VLLM_K3_SP_PREFILL_MIN_TOKENS: int = 4096
     VLLM_K3_SP_ROW_PROJ: int = 0
     VLLM_K3_SP_WEIGHT_STREAM: bool = True
+    VLLM_K3_SP_STREAM_OWN_ATTN: bool = False
     VLLM_ROCM_K31_MEGA_MOE_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS: int = 1024
@@ -1923,6 +1924,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keep them (about 23 + 10 GiB a GPU).
     "VLLM_K3_SP_WEIGHT_STREAM": lambda: bool(
         int(os.getenv("VLLM_K3_SP_WEIGHT_STREAM", "1"))
+    ),
+    # The stream pulls the o_proj of a KDA layer inside that layer's attention,
+    # beside its input GEMMs, instead of beside the experts of the layer before.
+    # Off: no gain on a 4-GPU slice, not measured on 8 GPUs.
+    "VLLM_K3_SP_STREAM_OWN_ATTN": lambda: bool(
+        int(os.getenv("VLLM_K3_SP_STREAM_OWN_ATTN", "0"))
     ),
     "VLLM_K3_SP_PREFILL_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_K3_SP_PREFILL_MIN_TOKENS", "4096")

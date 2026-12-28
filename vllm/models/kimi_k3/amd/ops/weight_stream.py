@@ -11,9 +11,11 @@ layer before leave the links idle.
 
 Schedule: ``ahead(i)`` issues, on the side stream and before the experts of
 layer i start, the pulls that belong beside them; ``wait(i + 1)`` at the start
-of the next layer orders all of them before its first use. "proj" weights
-(o_proj of KDA layers, MoE tail) are pulled in the layer before their use into
-two alternating buffer sets. "dsa" weights (ShardQ) are pulled in pieces over
+of the next layer orders all of them before its first use. "own" weights (o_proj
+of KDA layers) are pulled inside the attention that uses them, beside its input
+GEMMs, where the links are idle too: ``beside_input(i)``. "proj" weights (MoE
+tail) are pulled in the layer before their use into two alternating buffer sets.
+"dsa" weights (ShardQ) are pulled in pieces over
 all layers since the last sparse layer into one buffer set.
 
 Two things have hung or can hang the GPUs, and each has a guard here:
@@ -61,6 +63,8 @@ STALL_SECONDS = 120.0
 # A rank whose own pulls are finished waits this much longer: the first worker to
 # end takes the others with it, and the rank with the open pull must speak first.
 _BYSTANDER_SECONDS = 10.0
+# Added to the layer number in the progress words for the pulls inside attention.
+_OWN = 1000
 
 
 @triton.jit
@@ -236,13 +240,13 @@ class _Watchdog(threading.Thread):
         head = f"Kimi-K3 weight stream, rank {self.rank}: "
         if w[self.STARTED] != w[self.DONE]:
             return head + (
-                f"the pull of whole weights beside layer {w[self.STARTED]} has "
+                f"the pull of whole weights beside layer {w[self.STARTED] % _OWN} has "
                 f"not finished for {self.seconds:.0f} s."
             )
         return head + (
             f"a sequence-parallel prefill step has made no progress for "
             f"{self.seconds:.0f} s. All pulls issued so far are finished, the "
-            f"last beside layer {w[self.DONE]}: the stall is in a later "
+            f"last beside layer {w[self.DONE] % _OWN}: the stall is in a later "
             "collective or kernel, or on another rank."
         )
 
@@ -362,6 +366,7 @@ class WeightStream:
         dev: torch.device,
         proj: dict[int, list[Shard]],
         dsa: dict[int, list[Shard]],
+        own: dict[int, list[Shard]] | None = None,
     ):
         if _capturing():
             raise RuntimeError(
@@ -371,6 +376,7 @@ class WeightStream:
         self.side, self.rank, self.world, self.dev = side, rank, tp.world_size, dev
         all_ = {("proj", u, s.name): s for u, v in proj.items() for s in v}
         all_ |= {("dsa", u, s.name): s for u, v in dsa.items() for s in v}
+        all_ |= {("own", u, s.name): s for u, v in (own or {}).items() for s in v}
         for key, s in all_.items():
             w = s.weight
             assert w.dtype == torch.bfloat16 and w.is_contiguous(), key
@@ -391,10 +397,14 @@ class WeightStream:
         self.pulls: dict[int, list[Pull]] = {}
         for p in plan_pulls(shapes(proj), shapes(dsa)):
             self.pulls.setdefault(p.slot, []).append(p)
+        self.own_pulls = {
+            u: [Pull(u, u, "own", s.name, 0, s.weight.shape[0]) for s in v]
+            for u, v in (own or {}).items()
+        }
         self.bufs: dict[tuple, torch.Tensor] = {}
         self.whole: dict[tuple, torch.Tensor] = {}
         for (kind, u, name), s in all_.items():
-            # proj: layers u and u - 1 are alive together; dsa: one set.
+            # proj: layers u and u - 1 are alive together; dsa, own: one set.
             b = (kind, name, u % 2 if kind == "proj" else 0)
             R, K = s.weight.shape
             shape = (R * self.world, K) if s.dim == 0 else (R, K * self.world)
@@ -404,7 +414,9 @@ class WeightStream:
             assert self.bufs[b].data_ptr() % 32 == 0
             self.whole[kind, u, name] = self.bufs[b]
         self._by_weight = {
-            id(s.weight): self.whole[k] for k, s in all_.items() if k[0] == "proj"
+            id(s.weight): self.whole[k]
+            for k, s in all_.items()
+            if k[0] in ("proj", "own")
         }
         self._dsa_layer = {id(v[0].weight): u for u, v in dsa.items()}
         self.on = False
@@ -447,7 +459,7 @@ class WeightStream:
         _add_word[(1,)](self.words, _Watchdog.ENDED, num_warps=1)
 
     def proj(self, weight: torch.Tensor) -> torch.Tensor | None:
-        """The whole of a "proj" weight, valid in its own layer. None: this step
+        """The whole of a "proj" or "own" weight, valid in its layer. None: this step
         or this weight takes the path without row projections."""
         return self._by_weight.get(id(weight)) if self.on else None
 
@@ -469,12 +481,21 @@ class WeightStream:
         when everything of layer i that reads streamed attention weights and all
         work of layer i - 1 has been issued."""
         pulls = self.pulls.get(i, ()) if self.on else ()
-        if not pulls:
-            return
+        if pulls:
+            self._ev[i] = (self._issue(pulls, i), _segment())
+
+    def beside_input(self, i: int) -> torch.cuda.Event | None:
+        """Issue the pulls of layer i's "own" weights. Call when the row gathers
+        of its attention input have been issued. The caller waits for the event
+        after the input GEMMs, before the attention op cuts the graph."""
+        pulls = self.own_pulls.get(i, ()) if self.on else ()
+        return self._issue(pulls, i + _OWN) if pulls else None
+
+    def _issue(self, pulls, word: int) -> torch.cuda.Event:
         self.side.wait_stream(torch.cuda.current_stream())
         ctas = _CTAS_PER_RANK * self.world
         with torch.cuda.stream(self.side):
-            _set_word[(1,)](self.words, _Watchdog.STARTED, i, num_warps=1)
+            _set_word[(1,)](self.words, _Watchdog.STARTED, word, num_warps=1)
             for p in pulls:
                 key = (p.kind, p.layer, p.name)
                 s, buf = self.shards[key], self.whole[key]
@@ -497,10 +518,10 @@ class WeightStream:
                     BC=bc,
                     num_warps=4,
                 )
-            _set_word[(1,)](self.words, _Watchdog.DONE, i, num_warps=1)
+            _set_word[(1,)](self.words, _Watchdog.DONE, word, num_warps=1)
             ev = torch.cuda.Event()
             ev.record(self.side)
-        self._ev[i] = (ev, _segment())
+        return ev
 
     def wait(self, i: int) -> None:
         """Start of layer i: the pulls beside layer i - 1 (and, the side stream

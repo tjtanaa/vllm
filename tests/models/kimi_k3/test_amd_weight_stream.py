@@ -244,6 +244,35 @@ def test_small_steps_take_the_old_path(monkeypatch):
     sq.end()
 
 
+def test_own_weights_are_pulled_in_their_own_layer(monkeypatch):
+    s = object.__new__(ws.WeightStream)
+    pull = ws.Pull(4, 4, "own", "o_proj", 0, 7168)
+    issued: list = []
+
+    def issue(pulls, word):
+        issued.append((pulls, word))
+        return "event"
+
+    s.own_pulls, s.on = {4: [pull]}, True
+    monkeypatch.setattr(s, "_issue", issue)
+    assert s.beside_input(3) is None and s.beside_input(4) == "event"
+    assert issued == [([pull], 4 + ws._OWN)]  # its own number for the watchdog
+    s.on = False  # a small step
+    assert s.beside_input(4) is None and len(issued) == 1
+
+
+def test_plan_without_o_proj_leaves_the_slots_lighter():
+    proj, dsa = _k31()
+    proj = {u: [x for x in v if x is not O_PROJ] for u, v in proj.items()}
+    row_bytes = {("proj", n): b for n, _, b in PROJ_TAIL}
+    row_bytes |= {("dsa", n): b for n, _, b in DSA}
+    load: dict[int, int] = {}
+    for p in ws.plan_pulls(proj, dsa):
+        load[p.slot] = load.get(p.slot, 0) + p.rows * row_bytes[p.kind, p.name]
+    del load[91]
+    assert max(load.values()) < 36e6
+
+
 def test_a_moved_weight_is_refused():
     s, w = object.__new__(ws.WeightStream), torch.zeros(1)
     s._ptrs = [(w, w.data_ptr() + 64)]
