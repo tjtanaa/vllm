@@ -41,17 +41,21 @@ def _layer(attn, block_write=False):
 
 
 @pytest.mark.parametrize(
-    ("attn", "switch", "row_proj", "expected"),
+    ("attn", "switch", "row_proj", "keep_tail", "expected"),
     [
-        (_KDA(), "1", "3", True),
-        (_KDA(), "0", "3", False),
-        (_KDA(), "1", "2", False),
-        (_KDA("int8"), "1", "3", False),
-        (object(), "1", "3", False),
+        (_KDA(), "1", "3", "0", True),
+        (_KDA(), "0", "3", "0", False),
+        (_KDA(), "1", "2", "0", False),
+        (_KDA(), "1", "3", "1", False),
+        (_KDA("int8"), "1", "3", "0", False),
+        (object(), "1", "3", "0", False),
     ],
 )
-def test_only_before_a_kda_layer(monkeypatch, attn, switch, row_proj, expected):
+def test_only_before_a_kda_layer(
+    monkeypatch, attn, switch, row_proj, keep_tail, expected
+):
     monkeypatch.setenv("VLLM_K3_SP_EARLY_INPUT", switch)
+    monkeypatch.setenv("VLLM_K3_SP_KEEP_TAIL", keep_tail)
     monkeypatch.setenv("VLLM_K3_SP_ROW_PROJ", row_proj)
     monkeypatch.setattr(sp_mod, "_input_proj", lambda attn: attn)
     sp = SimpleNamespace(dev="cpu", world=2)
