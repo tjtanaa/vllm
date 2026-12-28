@@ -254,6 +254,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_K31_SHARED_EXPERT_DP: bool = False
     VLLM_ROCM_K31_SHARED_EXPERT_MXFP4: bool = False
     VLLM_K3_SP_SHARDQ: bool = False
+    VLLM_K3_SP_DSA_OWN_INPUTS: bool = True
     VLLM_K3_FUSED_INDEXER_PREP: bool = True
     VLLM_K3_INDEXER_SAMPLED_TOPK: bool = True
     VLLM_K3_INDEXER_LOGITS: bool = True
@@ -1989,6 +1990,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Off by default: every rank then keeps a full copy of the attention
     # projection weights (about 10 GiB per GPU on Kimi-K3.1).
     "VLLM_K3_SP_SHARDQ": lambda: bool(int(os.getenv("VLLM_K3_SP_SHARDQ", "0"))),
+    # With VLLM_K3_SP_SHARDQ, in DSA layers whose top-k a rank selects for its own
+    # rows only: compute the query, KV and indexer projections on own rows and
+    # gather the KV and the indexer keys instead of the 7168 wide layer input
+    # (vllm/models/kimi_k3/amd/ops/sp_own_inputs.py).
+    "VLLM_K3_SP_DSA_OWN_INPUTS": lambda: bool(
+        int(os.getenv("VLLM_K3_SP_DSA_OWN_INPUTS", "1"))
+    ),
     # Kimi-K3.1 MXFP4 indexer on ROCm: fold the key LayerNorm and the top-k
     # -1 fill into the key quantize/store launch, and the FP32 head weight
     # scaling and tile start clamp into the query quantize launch.
