@@ -101,11 +101,11 @@ def _meta(*shape, dtype) -> torch.Tensor:
     return torch.empty(shape, dtype=dtype, device="meta")
 
 
-def _decode_shape() -> tuple[int, int] | None:
+def _decode_shape(max_rows: int = 256) -> tuple[int, int] | None:
     """(rows, query rows a request) of the server's largest decode batch: `max_num_seqs`
     requests of `max_decode_query_len` (1 + k) rows, the builders' decode / prefill
-    split; rows capped at 256. The decode-only kernels (score + top-k, query gather,
-    combine) never see more rows, so their buffers are sized by it (the entries'
+    split; rows capped at `max_rows`. The decode-only kernels (score + top-k, query
+    gather: 256) never see more rows, so their buffers are sized by it (the entries'
     reasons guard the bound). None outside a server config."""
     from vllm.config import get_current_vllm_config_or_none
     from vllm.v1.attention.backend import max_decode_query_len
@@ -114,7 +114,7 @@ def _decode_shape() -> tuple[int, int] | None:
     if cfg is None:
         return None
     q = max_decode_query_len(cfg)
-    return max(1, min(256, cfg.scheduler_config.max_num_seqs * q)), q
+    return max(1, min(max_rows, cfg.scheduler_config.max_num_seqs * q)), q
 
 
 # ---------------------------------------------------------------------------
@@ -207,12 +207,13 @@ def _create_comms(want, rank, group, device, attn, world) -> None:
     if want["COMBINE"]:
         from amd_kernels.attention import mla_decode_common as mla
 
-        shape = _decode_shape()
+        shape = _decode_shape(257)
         kw = dict(
             heads=attn.num_local_heads * world,
             v_head=attn.v_head_dim,
             kv_lora=attn.kv_lora_rank,
-            max_tokens=None if shape is None else shape[0],
+            # more than 256 decode rows: as many as this build of the kernel takes
+            max_tokens=None if shape is None or shape[0] > 256 else shape[0],
             is_lse_base_on_e=True,
         )
         if not _fallback(
@@ -595,7 +596,7 @@ def build_weights(w) -> LayerWeights:
             _fallback("COMBINE", str(e))
             return lw
         if old is not None:
-            # the stock v_up-first combine stays for M > 256 on a
+            # the stock v_up-first combine stays for rows past the kernel's limit on a
             # view of the kernel's copy ([96, 512, 128] = w_uv_t^T: no second copy;
             # dcp_vup_bmm takes any strides and reads its transpose = w_uv_t)
             layer.W_UV_dcp = torch.nn.Parameter(
