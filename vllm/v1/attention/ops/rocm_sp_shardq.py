@@ -47,7 +47,7 @@ def begin(sp, rows: int, T: int) -> dict | None:
     stream = getattr(sp, "stream", None)
     # A step too small for streamed weights takes the path without ShardQ. The
     # choice depends on `rows` only, so every step of a graph size makes the same.
-    if envs.VLLM_K3_SP_SHARDQ and (stream is None or stream.on):
+    if envs.VLLM_K3_SP_SHARDQ and (stream is None or stream.on_dsa):
         _cap = dict(
             sp=sp,
             rows=rows,

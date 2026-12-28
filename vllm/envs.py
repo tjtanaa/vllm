@@ -245,6 +245,8 @@ if TYPE_CHECKING:
     VLLM_K3_SP_PREFILL_MIN_TOKENS: int = 4096
     VLLM_K3_SP_ROW_PROJ: int = 0
     VLLM_K3_SP_WEIGHT_STREAM: bool = True
+    VLLM_K3_SP_KEEP_TAIL: bool = False
+    VLLM_K3_SP_DSA_STREAM_MIN_ROWS: int = 896
     VLLM_ROCM_K31_MEGA_MOE_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS: int = 1024
@@ -1931,6 +1933,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keep them (about 23 + 10 GiB a GPU).
     "VLLM_K3_SP_WEIGHT_STREAM": lambda: bool(
         int(os.getenv("VLLM_K3_SP_WEIGHT_STREAM", "1"))
+    ),
+    # Keep the whole weights of the MoE tail (shared experts' down_proj and the
+    # latent up_proj, joined) on every GPU instead of streaming them: about 12 GiB
+    # a GPU on Kimi-K3.1. Every sequence-parallel step then runs the tail on own
+    # rows, also those too small for the stream. Independent of bit 1 of
+    # VLLM_K3_SP_ROW_PROJ.
+    "VLLM_K3_SP_KEEP_TAIL": lambda: bool(int(os.getenv("VLLM_K3_SP_KEEP_TAIL", "0"))),
+    # Padded rows a rank from which ShardQ's weights are streamed (the o_proj and
+    # tail weights: 1024).
+    "VLLM_K3_SP_DSA_STREAM_MIN_ROWS": lambda: int(
+        os.getenv("VLLM_K3_SP_DSA_STREAM_MIN_ROWS", "896")
     ),
     "VLLM_K3_SP_PREFILL_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_K3_SP_PREFILL_MIN_TOKENS", "4096")
