@@ -92,6 +92,20 @@ def _worker(rank: int, world: int, port: int) -> None:
         comm.ag_pull("x", got, j, k, R)
     assert torch.equal(got, want)
 
+    # ag_fields: the routed experts' four inputs, exact, in token order.
+    for _ in range(2):  # no entry barrier: another barrier between the calls
+        words = [
+            torch.randint(-(2**31), 2**31 - 1, (R, w), device=dev, generator=gen)
+            for w in (448, 28, 14, 14)
+        ]
+        words = [w.to(torch.int32) for w in words]
+        for w, got in zip(words, comm.ag_fields(*words, k)):
+            want = torch.empty(world, *w.shape, device=dev, dtype=torch.int32)
+            dist.all_gather_into_tensor(want, w)
+            want = want.view(world, k, Cr, -1).transpose(0, 1).reshape(ROWS, -1)
+            assert torch.equal(got, want)
+        comm.allreduce_vec(v, "v")
+
     # cols_chunk: every rank's column block of the own rows, exact, with the
     # rows past VALID zero. 1536: the KDA o_proj input at TP8.
     block = torch.randn(VALID, 1536, device=dev, generator=gen).bfloat16()

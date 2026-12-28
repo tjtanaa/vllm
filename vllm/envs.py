@@ -261,6 +261,7 @@ if TYPE_CHECKING:
     VLLM_K3_SP_O_PROJ_ONE_PIECE: bool = True
     VLLM_K3_SP_EARLY_INPUT: bool = True
     VLLM_K3_SP_COLS_NEXT_LOAD: bool = True
+    VLLM_K3_SP_PACK_FIELDS: bool = True
     VLLM_K3_FUSED_INDEXER_PREP: bool = True
     VLLM_K3_INDEXER_SAMPLED_TOPK: bool = True
     VLLM_K3_INDEXER_LOGITS: bool = True
@@ -2035,6 +2036,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # workgroups where no product runs beside the exchange (0: neither).
     "VLLM_K3_SP_COLS_NEXT_LOAD": lambda: bool(
         int(os.getenv("VLLM_K3_SP_COLS_NEXT_LOAD", "1"))
+    ),
+    # With VLLM_K3_SP_PREFILL: the routed experts' inputs are packed and unpacked by
+    # the kernels of their all-gather instead of by eight copies.
+    "VLLM_K3_SP_PACK_FIELDS": lambda: bool(
+        int(os.getenv("VLLM_K3_SP_PACK_FIELDS", "1"))
     ),
     # Kimi-K3.1 MXFP4 indexer on ROCm: fold the key LayerNorm and the top-k
     # -1 fill into the key quantize/store launch, and the FP32 head weight

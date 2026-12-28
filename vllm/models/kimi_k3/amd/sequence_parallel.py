@@ -788,6 +788,33 @@ def _moe(
     return _moe_tail(sp, moe, runner, lat, x, ev_x, keep, rows, H, T, main)
 
 
+def _field_widths(L: int, k: int) -> tuple[int, ...]:
+    """Bytes per row of the MXFP4 values, their scales, the expert ids and weights."""
+    return (L // 2, L // 32, 4 * k, 4 * k)
+
+
+def _ag_packed(sp: _SPState, fields, L: int, k: int):
+    """One all-gather of the four fields, packed by copies: (gathered, keep-alive)."""
+    R, widths = fields[0].shape[0], _field_widths(L, k)
+    packed = torch.empty(
+        R, cdiv(sum(widths), 128) * 64, dtype=torch.bfloat16, device=sp.dev
+    )
+    pb, o = packed.view(torch.uint8), 0
+    for t, n in zip(fields, widths):
+        pb[:, o : o + n] = t.contiguous().view(torch.uint8).view(R, n)
+        o += n
+    gathered = sp.ag(packed, "p")
+    return gathered, (packed, gathered)
+
+
+def _unpack(gathered: torch.Tensor, L: int, k: int) -> list[torch.Tensor]:
+    gb, o, parts = gathered.view(torch.uint8), 0, []
+    for n in _field_widths(L, k):
+        parts.append(gb[:, o : o + n].contiguous())
+        o += n
+    return parts
+
+
 def _gathered_routed_latent(sp: _SPState, runner, y, topk_w, topk_ids, T: int):
     """The TP routed experts on all tokens: the routed input projection on own
     rows, one all-gather of the MXFP4 latent, its scales and the routing, then
@@ -804,25 +831,21 @@ def _gathered_routed_latent(sp: _SPState, runner, y, topk_w, topk_ids, T: int):
     vals, scales = per_1x32_mx_quant_hip(
         lat_own, quant_dtype=dtypes.fp4x2, shuffle=False
     )
-    L, k = lat_own.shape[1], topk_ids.shape[1]
     fields = (vals, scales, topk_ids.to(torch.int32), topk_w.to(torch.float32))
-    widths = (L // 2, L // 32, 4 * k, 4 * k)  # bytes per row
-    packed = torch.empty(
-        R, cdiv(sum(widths), 128) * 64, dtype=torch.bfloat16, device=sp.dev
-    )
-    pb, o = packed.view(torch.uint8), 0
-    for t, n in zip(fields, widths):
-        pb[:, o : o + n] = t.contiguous().view(torch.uint8).view(R, n)
-        o += n
-    gathered = sp.ag(packed, "p")
+    L, k = lat_own.shape[1], topk_ids.shape[1]
+    one = envs.VLLM_K3_SP_PACK_FIELDS and L % 128 == 0 and k <= 32 and L <= 4096
+    if one:
+        words = [t.contiguous().view(torch.uint8).view(R, -1) for t in fields]
+        parts = sp.comm.ag_fields(*(t.view(torch.int32) for t in words), _CHUNKS)
+        keep = (*words, *parts)
+    else:
+        gathered, keep = _ag_packed(sp, fields, L, k)
     # The shared experts' input, gathered beside the routed experts, and then the
     # next layers' streamed weights.
     x, ev_x = sp.ag_async(y, "x")
     _pull_ahead(sp)
-    gb, o, parts = gathered.view(torch.uint8), 0, []
-    for n in widths:
-        parts.append(gb[:, o : o + n].contiguous())
-        o += n
+    if not one:
+        parts = _unpack(gathered, L, k)
     vals_all = parts[0].view(dtypes.fp4x2)
     scales_all = parts[1].view(dtypes.fp8_e8m0)
     ids_all = parts[2].view(torch.int32).to(topk_ids.dtype)
@@ -846,7 +869,7 @@ def _gathered_routed_latent(sp: _SPState, runner, y, topk_w, topk_ids, T: int):
         del proj.forward_quantized
         del proj.min_sharded_tokens
     lat = lat[..., : runner.moe_config.hidden_dim].contiguous()
-    return lat, x, ev_x, (packed, gathered)
+    return lat, x, ev_x, keep
 
 
 def _moe_tail(sp: _SPState, moe, runner, lat, x, ev_x, keep, rows, H, T, main):
