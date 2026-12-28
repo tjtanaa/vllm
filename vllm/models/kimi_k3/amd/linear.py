@@ -82,6 +82,7 @@ from vllm.models.kimi_k3.amd import (
     akr_runtime,
     akr_switch,
     akr_target,
+    expert_placement,
     sequence_parallel,
 )
 from vllm.models.kimi_k3.amd.dsa import KimiK3DSAAttention
@@ -1582,6 +1583,8 @@ class KimiLinearForCausalLM(
         return MambaStateCopyFuncCalculator.kda_state_copy_func()
 
     def process_weights_after_loading(self) -> None:
+        # First: everything below, and every graph, may keep weight addresses.
+        expert_placement.place([m for m in self.modules() if isinstance(m, KimiMoE)])
         for module in self.modules():
             if isinstance(module, KimiK3MultiHeadLatentAttentionWrapper):
                 module.process_weights_after_loading()

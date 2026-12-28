@@ -45,7 +45,12 @@ import torch
 
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.logger import init_logger
-from vllm.models.kimi_k3.amd import akr_config, akr_runtime, akr_switch
+from vllm.models.kimi_k3.amd import (
+    akr_config,
+    akr_runtime,
+    akr_switch,
+    expert_placement,
+)
 
 logger = init_logger(__name__)
 
@@ -139,7 +144,7 @@ def setup(moe, config) -> bool:
     )
 
 
-def _expert_weights(runner):
+def expert_params(runner) -> list[torch.nn.Parameter]:
     r = runner.routed_experts
     w13 = getattr(r, "w13_weight", None)
     if w13 is None:
@@ -147,7 +152,11 @@ def _expert_weights(runner):
     w2 = getattr(r, "w2_weight", None)
     if w2 is None:
         w2 = r.w2_weight_packed
-    return w13.data, r.w13_weight_scale.data, w2.data, r.w2_weight_scale.data
+    return [w13, r.w13_weight_scale, w2, r.w2_weight_scale]
+
+
+def _expert_weights(runner):
+    return tuple(p.data for p in expert_params(runner))
 
 
 # (device index, rows, width) -> zeros for the load-time reason checks
@@ -262,6 +271,7 @@ def prepare(moe) -> bool:
         return False
     if akr_config.unsupported_reason("moe", lib.moe_weights_unsupported_reason(*w)):
         return False
+    expert_placement.addresses_taken("the MoE layer states")
     weights = lib.moe_weights(*w)
     gate_w, bias = moe.gate.weight, moe.gate.e_score_correction_bias
     router_ok = akr_switch.on("ROUTER") and not akr_config.unsupported_reason(
