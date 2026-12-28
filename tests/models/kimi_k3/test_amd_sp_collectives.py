@@ -100,10 +100,15 @@ def _worker(rank: int, world: int, port: int) -> None:
     blocks = torch.empty(world, ROWS, 1536, device=dev, dtype=torch.bfloat16)
     dist.all_gather_into_tensor(blocks, padded)
     whole = blocks.transpose(0, 1).reshape(ROWS, world * 1536)
-    for j in range(k):
-        got = comm.cols_chunk(block, "p", 64, j, k, R)
-        done = slice(j * Cr, (j + 1) * Cr)
-        assert torch.equal(got[done], whole[mine[j]])
+    for next_load, alone in (("0", False), ("1", False), ("1", True)):
+        os.environ["VLLM_K3_SP_COLS_NEXT_LOAD"] = next_load
+        for j in range(k):
+            got = comm.cols_chunk(block, "p", 64, j, k, R, alone)
+            done = slice(j * Cr, (j + 1) * Cr)
+            assert torch.equal(got[done], whole[mine[j]])
+            got[done] = 7.0  # the next variant has to write every value
+        torch.cuda.synchronize()
+        dist.barrier()
 
     # rs_enter runs the entry barrier of the rs_chunk sequence after it.
     comm.rs_enter("p", ROWS * 7168, (R, k, 7168))
