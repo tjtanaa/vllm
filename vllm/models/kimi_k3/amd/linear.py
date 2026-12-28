@@ -1674,6 +1674,7 @@ class KimiLinearForCausalLM(
                 kda_layer, 1 + (spec.num_speculative_tokens if spec is not None else 0)
             )
         if ok_moe:
+            akr_moe.prepare_front(ok_moe)
             # one layer's weights are enough to allocate the shared stream workspaces
             akr_moe.prewarm_capture_stream(ok_moe[0])
             # the capture streams borrow this stream's set: no set per stream

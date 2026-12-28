@@ -47,6 +47,7 @@ from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.logger import init_logger
 from vllm.models.kimi_k3.amd import (
     akr_config,
+    akr_moe_front,
     akr_runtime,
     akr_switch,
     expert_placement,
@@ -372,11 +373,17 @@ def forward(moe, x: torch.Tensor) -> torch.Tensor:
 
     mode = akr_switch.shared_mode()
     sx, shared = runner._shared_experts, None
-    if mode == "start":
+    one = akr_moe_front.takes(m)
+    if mode == "start" and not one:
         sx, shared = _shared(moe, x)
 
     # router + sort
-    if st.router_ok:
+    if one:  # with the latent down projection and the shared experts in one launch
+        aux = _aux(moe, m, dev, st.topk)
+        assert akr_moe_front.front is not None
+        codes, scales, shared = akr_moe_front.front(moe, x, aux)
+        sort = lib.moe_sort_from_aux(aux, weights=st.weights)
+    elif st.router_ok:
         aux = _aux(moe, m, dev, st.topk)
         lib.router_sigmoid_bias_topk(
             x,
@@ -398,7 +405,9 @@ def forward(moe, x: torch.Tensor) -> torch.Tensor:
         sort = lib.moe_sort(topk_ids, topk_w, weights=st.weights)
 
     # latent down projection (+ MXFP4 quant)
-    if st.down_ok:
+    if one:
+        pass
+    elif st.down_ok:
         codes, scales = gl.bf16_latent_down_mxfp4_quant(
             x, runner.routed_input_transform.weight.data, shuffled=False
         )
@@ -407,14 +416,16 @@ def forward(moe, x: torch.Tensor) -> torch.Tensor:
         y = y[0] if isinstance(y, tuple) else y
         codes, scales = lib.quantize_moe_activations(y.contiguous(), weights=st.weights)
 
-    if mode != "start":
+    if mode != "start" and not one:
         # the shared experts fork here (aux stream) so that the placement-sensitive
         # down-projection kernel (and the router) never run beside them
         sx, shared = _shared(moe, x)
 
     # routed experts
     fold = st.tail_ok and akr_switch.on("SLOT_FOLD") and m <= SLOT_FOLD_MAX_M
-    exp_out = lib.mxfp4_moe_experts(codes, scales, st.weights, sort, reduce=not fold)
+    exp_out = akr_moe_front.routed_experts(
+        lib, codes, scales, st.weights, sort, reduce=not fold
+    )
 
     # join the shared experts BEFORE the persistent 8-rank tail kernel: no aux-stream
     # kernel may be in flight while it spins (co-residency), and it needs shared_output
@@ -486,6 +497,23 @@ def swap_stream_workspaces(dev: int, a: int, b: int) -> None:
     _gemm().latent_down_swap_stream_workspaces(dev, a, b)
 
 
+def _graph_sizes() -> list[int]:
+    from vllm.config import get_current_vllm_config_or_none
+
+    cfg = get_current_vllm_config_or_none()
+    sizes = cfg.compilation_config.cudagraph_capture_sizes if cfg else []
+    return sorted({m for m in sizes if 1 <= m <= MAX_M} | {16, MAX_M})
+
+
+def prepare_front(moes: list) -> None:
+    """The one-launch front (`akr_moe_front`) for the layers `prepare` took; a TP
+    collective. Row counts without a graph keep the separate launches."""
+    rows = [m for m in _graph_sizes() if m <= max_rows()]
+    akr_moe_front.prepare(
+        moes, rows, lambda q, m: _aux(q, m, q.gate.weight.device, _topk(q))
+    )
+
+
 def prewarm_capture_stream(moe) -> None:
     """One eager call of the stream-keyed kernels on the CURRENT stream.
 
@@ -501,15 +529,7 @@ def prewarm_capture_stream(moe) -> None:
     runner = moe.experts
     dev = torch.device("cuda", torch.accelerator.current_device_index())
     lib, gl = _moe(), _gemm()
-    from vllm.config import get_current_vllm_config_or_none
-
-    cfg = get_current_vllm_config_or_none()
-    sizes = [
-        m
-        for m in (cfg.compilation_config.cudagraph_capture_sizes if cfg else [])
-        if 1 <= m <= MAX_M
-    ]
-    sizes = sorted(set(sizes) | {16, MAX_M})
+    sizes = _graph_sizes()
     n_experts = moe.gate.weight.shape[0]
     for m in sizes:
         x = torch.zeros(m, st.hidden, dtype=torch.bfloat16, device=dev)
@@ -544,7 +564,9 @@ def prewarm_capture_stream(moe) -> None:
                 weights=st.weights,
             )
         fold = st.tail_ok and akr_switch.on("SLOT_FOLD") and m <= SLOT_FOLD_MAX_M
-        lib.mxfp4_moe_experts(codes, scales, st.weights, sort, reduce=not fold)
+        akr_moe_front.routed_experts(
+            lib, codes, scales, st.weights, sort, reduce=not fold
+        )
 
 
 def warm_tail(moe) -> None:
