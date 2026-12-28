@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MoE front of one rank in one launch (credit: amd-kernels): router, top-16, expert sort, this rank's columns of the latent down projection with
 the exchange of the MXFP4 blocks between the ranks (protocol: amd_kernels collectives/handshake_ranks8), shared gate and up, SiTU and, with sd=1, the
-shared down projection. Generated from the wide front (frk.py family) and fsk.py."""
+shared down projection. Generated code."""
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from amd_kernels.common import buffer_ops

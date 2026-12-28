@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""MoE front in one launch: the split over the ranks changes no bit of the output."""
+"""MoE front in one launch: same expert list and MXFP4 output, bit for bit, as the
+separate kernels; the shared experts are close to FP32 and equal on every rank."""
 
 import socket
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -16,6 +18,7 @@ pytest.importorskip("amd_kernels")
 WORLD = 4
 # 84 rows: the last size with the shared down projection inside; 192: the largest
 ROWS = [1, 16, 48, 84, 88, 192]
+ERR = 0.05  # 0.004 to 0.016 measured
 
 
 def _on_gfx950() -> bool:
@@ -31,21 +34,21 @@ def _on_gfx950() -> bool:
 def _layer(device, gen):
     def w(*shape):
         x = torch.randn(*shape, device=device, generator=gen) * 0.02
-        return SimpleNamespace(data=x.to(torch.bfloat16))
+        return x.to(torch.bfloat16)
 
     down = w(7168, 768)
 
     class Down:
         weight = down
+        tp_size = WORLD
 
         def __call__(self, x):
-            return torch.mm(x, down.data.t()), None
+            return torch.mm(x, down.t()), None
 
     bias = torch.randn(896, device=device, generator=gen) * 0.02
     return SimpleNamespace(
-        gate=SimpleNamespace(
-            weight=w(896, 7168), e_score_correction_bias=SimpleNamespace(data=bias)
-        ),
+        _akr_state=SimpleNamespace(router_ok=True, down_ok=True),
+        gate=SimpleNamespace(weight=w(896, 7168), e_score_correction_bias=bias),
         experts=SimpleNamespace(
             routed_input_transform=SimpleNamespace(weight=w(3584, 7168))
         ),
@@ -53,6 +56,24 @@ def _layer(device, gen):
             gate_up_proj=SimpleNamespace(weight=w(1536, 7168)), down_proj=Down()
         ),
     )
+
+
+def _separate(layer, x, aux):
+    from amd_kernels.gemm import bf16_common
+    from amd_kernels.moe import latent_moe_common
+
+    gate, shared = layer.gate, layer.shared_experts
+    bias = gate.e_score_correction_bias.data
+    latent_moe_common.router_sigmoid_bias_topk(
+        x, gate.weight.data, bias, 1.0, topk=16, shuffled=False, aux=aux
+    )
+    codes, scales = bf16_common.bf16_latent_down_mxfp4_quant(
+        x, layer.experts.routed_input_transform.weight.data, shuffled=False
+    )
+    g, up = (x.float() @ shared.gate_up_proj.weight.data.float().t()).chunk(2, dim=1)
+    # SiTU GLU with beta 4 and linear beta 25
+    act = 4 * torch.tanh(g / 4) * torch.sigmoid(g) * (25 * torch.tanh(up / 25))
+    return codes, scales, act @ shared.down_proj.weight.data.float().t()
 
 
 def _outputs(out, aux) -> dict:
@@ -80,23 +101,44 @@ def _rank_main(rank: int, port: int) -> None:
     dev = torch.device("cuda", rank)
     gen = torch.Generator(device=dev).manual_seed(3)
     layer = _layer(dev, gen)
-    comm = akr_moe_front.Comm(rank, WORLD, dist.group.WORLD, dev)
-    split = akr_moe_front.Front(comm, ROWS, dev)
-    whole = akr_moe_front.Front(None, ROWS, dev)
+    group = SimpleNamespace(
+        rank_in_group=rank, world_size=WORLD, cpu_group=dist.group.WORLD
+    )
+    with patch("vllm.distributed.parallel_state.get_tp_group", lambda: group):
+        akr_moe_front.prepare(
+            [layer], ROWS, lambda moe, m: router.make_aux(m, dev, False)
+        )
+    front = akr_moe_front.front
+    assert front is not None and all(map(akr_moe_front.takes, ROWS))
     for call in range(3):  # both mailbox slots, and the first one again
         for m in ROWS:
             x = torch.randn(m, 7168, device=dev, generator=gen).to(torch.bfloat16)
             auxes = [router.make_aux(m, dev, False) for _ in range(2)]
-            got = _outputs(split(layer, x, auxes[0]), auxes[0])
-            want = _outputs(whole(layer, x, auxes[1]), auxes[1])
+            got = _outputs(front(layer, x, auxes[0]), auxes[0])
+            want = _outputs(_separate(layer, x, auxes[1]), auxes[1])
+            shared, ref = got.pop("shared"), want.pop("shared")
+            weights, ref_weights = got.pop("weights"), want.pop("weights")
             for name, v in want.items():
-                if name == "shared" and whole.shared_down(m) != split.shared_down(m):
-                    # the separate product here is torch.mm: another summation order
-                    torch.testing.assert_close(got[name], v, rtol=2e-2, atol=1e-3)
-                else:
-                    assert torch.equal(got[name], v), (rank, call, m, name)
+                assert torch.equal(got[name], v), (rank, call, m, name)
+            # 1 to 5% of the weights differ in the last bits
+            torch.testing.assert_close(weights, ref_weights, rtol=1e-6, atol=0)
+            # worst column against the mean column norm; a lost column gives about 1
+            err = (shared.float() - ref).norm(dim=0).max() / ref.square().mean().sqrt()
+            assert err / m**0.5 < ERR, (rank, call, m, float(err / m**0.5))
+            every = [torch.empty_like(shared.cpu()) for _ in range(WORLD)]
+            dist.all_gather(every, shared.cpu())
+            assert all(torch.equal(e, every[0]) for e in every), (call, m)
     dist.barrier()
     dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world", [1, 2, 16])
+def test_other_group_sizes_keep_the_separate_kernels(world):
+    layer = _layer("cpu", torch.Generator().manual_seed(3))
+    group = SimpleNamespace(rank_in_group=0, world_size=world, cpu_group=None)
+    with patch("vllm.distributed.parallel_state.get_tp_group", lambda: group):
+        akr_moe_front.prepare([layer], ROWS, None)
+    assert akr_moe_front.front is None and not akr_moe_front.takes(1)
 
 
 # One card a rank: all workgroups of a launch must be resident at the same time, so two
@@ -105,7 +147,7 @@ def _rank_main(rank: int, port: int) -> None:
     not _on_gfx950() or torch.accelerator.device_count() < WORLD,
     reason=f"needs {WORLD} gfx950 GPUs",
 )
-def test_split_front_matches_whole_front_on_every_rank():
+def test_front_matches_the_separate_kernels_on_every_rank():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]

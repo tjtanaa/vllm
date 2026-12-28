@@ -3,9 +3,10 @@
 """The first kernels of an MoE decode layer (`akr_moe.forward`) in one launch: router,
 top-16, expert sort, latent down projection + MXFP4 quant, shared experts.
 
-Split form (4 or 8 TP ranks): each rank multiplies only its own columns of the latent
-down projection and the ranks exchange the quantized blocks inside the launch. Every
-rank ends with the same codes, scales and expert list as without the split.
+Only with 4 or 8 TP ranks; others keep the separate launches. Each rank multiplies
+only its own columns of the latent down projection and the ranks exchange the quantized
+blocks inside the launch. Every rank ends with the same codes, scales and expert list as
+from the separate launches; some expert weights differ in the last bits.
 
 Rules of the exchange:
 - Every rank launches the same row counts in the same order. The decode steps do; the
@@ -13,16 +14,15 @@ Rules of the exchange:
 - A late rank only makes its peers wait. The wait has no time limit, like the other
   rank-to-rank kernels of the layer: after a limit the step would go on with wrong
   codes.
-- All 224 workgroups of a launch must be on the card at the same time (true without the
-  split too). So no other waiting kernel may run beside it: no second process on the
-  card, no rank-to-rank kernel on another stream.
+- All 224 workgroups of a launch must be on the card at the same time. So no other
+  waiting kernel may run beside it: no second process on the card, no rank-to-rank
+  kernel on another stream.
 - The call number lives in device memory (`Comm.ctr`) and starts at 0 on all ranks in
   `prepare`. If one rank fails between two launches, the numbers no longer agree:
   restart the engine, as for the other rank-to-rank kernels.
 
 Switches (read at load):
 - VLLM_KIMI_AKR_MOE_FRONT=0: separate launches, as before.
-- VLLM_KIMI_AKR_MOE_SPLIT_DOWN=0: one launch, each rank computes all columns.
 - VLLM_KIMI_AKR_MOE_SHARED_DOWN_IN_FRONT=0: the shared down projection stays a
   launch of its own.
 - VLLM_KIMI_AKR_EXPERTS_TN512=0: 256 instead of 512 output columns a group in the
@@ -116,8 +116,8 @@ def _launch_split(
 
 
 class Front:
-    def __init__(self, comm: Comm | None, rows: list[int], device) -> None:
-        from vllm.models.kimi_k3.amd.ops.third_party.moe_front import frk
+    def __init__(self, comm: Comm, rows: list[int], device) -> None:
+        from vllm.models.kimi_k3.amd.ops.third_party.moe_front import split
 
         _, router = _kernels()
         self.comm = comm
@@ -126,14 +126,14 @@ class Front:
         self.shared_hi = 0
         if _on("MOE_SHARED_DOWN_IN_FRONT"):
             # 224 groups: 0..rows-1 route tokens, 112 // world exchange, 112 multiply
-            self.shared_hi = 112 if comm is None else 112 - 112 // comm.world
+            self.shared_hi = 112 - 112 // comm.world
 
         def z(n, dtype=torch.int32):
             return torch.zeros(n, dtype=dtype, device=device)
 
         top = (max(rows) + 15) // 16
-        partial = z(frk.partial_bytes(top, 4), torch.uint8)
-        count = z(frk.TILES * frk.CNT_STRIDE, torch.uint8)
+        partial = z(split.partial_bytes(top, 4), torch.uint8)
+        count = z(split.TILES * split.CNT_STRIDE, torch.uint8)
         shared_slabs = z(56 * 4 * 2 * top * 1024, torch.uint8)
         # The kernels keep their call tags in these buffers, so a buffer belongs to one
         # kernel: the flags to a tile count and form, the sort workspace to a row count.
@@ -176,16 +176,7 @@ class Front:
             scales, top_w, top_id, aux, shared.gate_up_proj.weight.data, act,
         )  # fmt: skip
         w_out = shared.down_proj.weight.data
-        if self.comm is not None:
-            _launch_split(self.comm, *head, w_out, out, self.ws[m])
-        elif inside:
-            from vllm.models.kimi_k3.amd.ops.third_party.moe_front import fsh
-
-            fsh.launch(*head, w_out, out, self.ws[m])
-        else:
-            from vllm.models.kimi_k3.amd.ops.third_party.moe_front import frh
-
-            frh.launch(*head, self.ws[m])
+        _launch_split(self.comm, *head, w_out, out, self.ws[m])
         return codes, scales, out if inside else shared.down_proj(act)[0]
 
 
@@ -231,11 +222,12 @@ def prepare(moes: list, rows: list[int], aux_of) -> None:
     if akr_config.unsupported_reason("moe", why):
         return
     tp = get_tp_group()
+    if tp.world_size not in (4, 8):
+        logger.info("Kimi-K3 MoE front: off, needs 4 or 8 TP ranks")
+        return
     dev = moes[0].gate.weight.device
     rows = sorted({m for m in rows if 1 <= m <= MAX_M})
-    comm = None
-    if _on("MOE_SPLIT_DOWN") and tp.world_size in (4, 8):
-        comm = Comm(tp.rank_in_group, tp.world_size, tp.cpu_group, dev)
+    comm = Comm(tp.rank_in_group, tp.world_size, tp.cpu_group, dev)
     with torch.inference_mode():
         new = Front(comm, rows, dev)
         for m in rows:
@@ -244,9 +236,9 @@ def prepare(moes: list, rows: list[int], aux_of) -> None:
         torch.accelerator.synchronize()
     front = new
     logger.info(
-        "Kimi-K3 MoE front: one launch, latent down projection %s, shared down "
-        "projection inside at %d..%d rows, %d row counts",
-        f"split over {comm.world} ranks" if comm is not None else "on every rank",
+        "Kimi-K3 MoE front: one launch, latent down projection split over %d ranks, "
+        "shared down projection inside at %d..%d rows, %d row counts",
+        comm.world,
         new.shared_lo,
         new.shared_hi,
         len(rows),
