@@ -72,11 +72,14 @@ class SpecializedDecodeMixin:
                 levers.activate_preparation()
 
     def build_specialized_decode(self) -> None:
+        from vllm.models.kimi_k3.amd import expert_placement
         from vllm.models.kimi_k3.amd.specialized_decode.runtime.decode import (
             SpecializedDecode,
         )
 
         assert self.specialized_decode_config is not None
+        # Its launch tables keep the addresses of the weights.
+        expert_placement.addresses_taken("the specialized decode")
         self.specialized_decode = SpecializedDecode(
             self.model, self.specialized_decode_config
         )

@@ -14,7 +14,9 @@ keeps an address of them (kernel states, graphs, handles for other ranks). Such
 code calls `addresses_taken`; `place` does nothing after that.
 
 Every rank decides alone, without collectives. `VLLM_KIMI_EXPERT_PLACEMENT=0`
-turns it off. Any failure leaves the weights where they are.
+turns it off, `=all` also runs it where another engine reads the same weights (the
+specialized decode without the own expert kernel of `akr_moe`). Any failure leaves the
+weights where they are.
 """
 
 import os
@@ -45,9 +47,12 @@ def addresses_taken(who: str) -> None:
         _taken.append(who)
 
 
+def _mode() -> str:
+    return os.environ.get("VLLM_KIMI_EXPERT_PLACEMENT", "1").strip().lower()
+
+
 def enabled() -> bool:
-    v = os.environ.get("VLLM_KIMI_EXPERT_PLACEMENT", "1").strip().lower()
-    return v not in ("0", "false", "off", "no")
+    return _mode() not in ("0", "false", "off", "no")
 
 
 def two_groups(times: list[float]) -> tuple[float, float]:
@@ -234,11 +239,15 @@ def _place(sets: list[list[torch.nn.Parameter]], probe) -> None:
 
 
 def place(moes: list) -> None:
-    """Move slow expert layers of `moes` (KimiMoE that run the own expert kernel)
-    into fast free memory."""
+    """Move slow expert layers of `moes` (KimiMoE) into fast free memory."""
     from vllm.models.kimi_k3.amd import akr_moe, akr_switch
 
-    if not moes or not enabled() or not akr_switch.on("EXPERTS"):
+    if not enabled():
+        return
+    if _mode() != "all":
+        # only the layers that run the own expert kernel, which is also the probe
+        moes = [m for m in moes if m._akr_moe] if akr_switch.on("EXPERTS") else []
+    if not moes:
         return
     if _taken:
         logger.warning(
@@ -249,6 +258,9 @@ def place(moes: list) -> None:
         return
     try:
         sets = [akr_moe.expert_params(m.experts) for m in moes]
+        if tuple(sets[0][0].shape) not in akr_moe._moe().mxfp4_moe_experts_shapes():
+            logger.info("Kimi-K3 expert placement: skipped, no kernel to time them")
+            return
         shapes = {tuple((p.shape, p.dtype, p.device) for p in s) for s in sets}
         if len(shapes) != 1 or sets[0][0].device.type != "cuda":
             logger.info("Kimi-K3 expert placement: skipped, layers are not alike")

@@ -1589,9 +1589,7 @@ class KimiLinearForCausalLM(
 
     def process_weights_after_loading(self) -> None:
         # First: everything below, and every graph, may keep weight addresses.
-        expert_placement.place(
-            [m for m in self.modules() if isinstance(m, KimiMoE) and m._akr_moe]
-        )
+        expert_placement.place([m for m in self.modules() if isinstance(m, KimiMoE)])
         for module in self.modules():
             if isinstance(module, KimiK3MultiHeadLatentAttentionWrapper):
                 module.process_weights_after_loading()
