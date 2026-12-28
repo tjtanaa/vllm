@@ -34,6 +34,7 @@ from dataclasses import dataclass
 
 import torch
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.models.kimi_k3.amd import expert_placement
 from vllm.triton_utils import tl, triton
@@ -51,6 +52,8 @@ logger = init_logger(__name__)
 #   row projections, against ShardQ only           -3.7 %   -8.9 %    -9.1 %
 #   both, against both off                                            -22.6 %
 STREAM_MIN_TOKENS = 8192
+# The same as rows of one rank, which is what decides.
+STREAM_MIN_ROWS = STREAM_MIN_TOKENS // 8
 
 # Workgroups per peer, as in sp_collectives: fill the link, leave the GPU to the
 # experts beside the pull.
@@ -407,7 +410,7 @@ class WeightStream:
             id(s.weight): self.whole[k] for k, s in all_.items() if k[0] == "proj"
         }
         self._dsa_layer = {id(v[0].weight): u for u, v in dsa.items()}
-        self.on = False
+        self.on = self.on_dsa = False
         self._ev: dict[int, tuple] = {}
         self.words = torch.zeros(4, dtype=torch.int32).pin_memory()
         main = torch.cuda.current_stream()
@@ -439,7 +442,9 @@ class WeightStream:
                     "Kimi-K3 weight stream: a weight moved after its address "
                     "went to the peers (weight reload or sleep mode)."
                 )
-        self.on = rows >= STREAM_MIN_TOKENS
+        own = rows // self.world
+        self.on = own >= STREAM_MIN_ROWS
+        self.on_dsa = own >= envs.VLLM_K3_SP_DSA_STREAM_MIN_ROWS
         self._ev.clear()
         _add_word[(1,)](self.words, _Watchdog.BEGUN, num_warps=1)
 
@@ -468,7 +473,11 @@ class WeightStream:
         """Issue the pulls of slot i. Call before the experts of layer i start,
         when everything of layer i that reads streamed attention weights and all
         work of layer i - 1 has been issued."""
-        pulls = self.pulls.get(i, ()) if self.on else ()
+        pulls = [
+            p
+            for p in self.pulls.get(i, ())
+            if (self.on if p.kind == "proj" else self.on_dsa)
+        ]
         if not pulls:
             return
         self.side.wait_stream(torch.cuda.current_stream())
