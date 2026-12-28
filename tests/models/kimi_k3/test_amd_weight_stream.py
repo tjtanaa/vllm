@@ -227,15 +227,21 @@ def test_small_steps_take_the_old_path(monkeypatch):
     s = object.__new__(ws.WeightStream)
     w = torch.zeros(1)
     s._by_weight, s.pulls = {id(w): "whole"}, {0: [ws.Pull(0, 1, "proj", "up", 0, 16)]}
-    s._ptrs, s._ev, s.words = [(w, w.data_ptr())], {}, None
+    s._ptrs, s._ev, s.words, s.world = [(w, w.data_ptr())], {}, None, 8
     monkeypatch.setattr(ws, "_add_word", {(1,): lambda *a, **k: None})
-    s.begin_step(ws.STREAM_MIN_TOKENS - 128)
+    # ShardQ's weights start at fewer rows than the o_proj and tail weights.
+    s.begin_step(896 * 8)
+    assert not s.on_dsa and not s.on
+    monkeypatch.setenv("VLLM_K3_SP_DSA_STREAM_MIN_ROWS", "896")
+    s.begin_step(896 * 8)
+    assert s.on_dsa and not s.on
+    s.begin_step(896 * 8 - 128)
     assert s.proj(w) is None
     s.ahead(0)  # issues nothing: this object has no side stream
     monkeypatch.setenv("VLLM_K3_SP_SHARDQ", "1")
     rows = ws.STREAM_MIN_TOKENS
-    sp = SimpleNamespace(stream=s, world=1, own_rows=lambda rows: [])
-    assert sq.begin(sp, rows - 128, rows - 200) is None
+    sp = SimpleNamespace(stream=s, world=8, own_rows=lambda rows: [])
+    assert sq.begin(sp, 896 * 8 - 128, 7000) is None
     s.begin_step(rows)
     assert s.proj(w) == "whole"
     assert sq.begin(sp, rows, rows) is not None

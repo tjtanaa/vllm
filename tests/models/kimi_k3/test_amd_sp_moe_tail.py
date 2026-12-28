@@ -103,3 +103,62 @@ def test_moe_tail_matches_reference(monkeypatch, inter, method):
     if joined:  # the slice of up_proj is held once
         storage = runner._k3_sp_tail.untyped_storage().data_ptr()
         assert runner._k3_sp_up_proj.untyped_storage().data_ptr() == storage
+
+
+def test_kept_tail_matches_reference(monkeypatch):
+    """One product on own rows with the kept [down | up] weight, at every step
+    size: no stream object takes part."""
+    from vllm.models.kimi_k3.amd import sequence_parallel as S
+
+    monkeypatch.setenv("VLLM_K3_SP_ROW_PROJ", "3")
+    inter, R = 128, ROWS // WORLD
+
+    def rand(*shape):
+        return torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+
+    whole, norm = rand(HIDDEN, WORLD * inter + LATENT), rand(LATENT)
+    own_act, own_lat = rand(R, WORLD * inter), rand(R, LATENT)
+    calls = []
+
+    def rs_chunk(part, name, ctas, j, k, rows, out):
+        calls.append("latent")
+        out[j * R // k : (j + 1) * R // k] = own_lat[j * R // k : (j + 1) * R // k]
+
+    def cols_chunk(x, name, ctas, j, k, rows):
+        calls.append("cols")
+        return own_act
+
+    sp = _FakeSP(None)
+    sp.comm = SimpleNamespace(
+        rs_enter=lambda *a: calls.append("enter"),
+        rs_chunk=rs_chunk,
+        cols_chunk=cols_chunk,
+    )
+
+    def rms_norm(x):
+        x = x.float()
+        rs = (x.square().mean(1, keepdim=True) + EPS).rsqrt()
+        return (x * rs * norm.float()).to(torch.bfloat16)
+
+    runner = SimpleNamespace(
+        _k3_sp_kept_tail=whole,
+        routed_output_transform=SimpleNamespace(norm=rms_norm),
+    )
+    mlp = SimpleNamespace(gate_up_proj=lambda x: (x, None), act_fn=lambda x: x)
+    out = S._moe_tail(
+        sp,
+        SimpleNamespace(shared_experts=mlp),
+        runner,
+        rand(VALID, LATENT),
+        rand(VALID, inter),
+        [torch.cuda.Event()],
+        (),
+        ROWS,
+        HIDDEN,
+        VALID,
+        torch.cuda.current_stream(),
+    )
+    want = torch.cat([own_act, rms_norm(own_lat)], 1).double() @ whole.double().t()
+    assert out.shape == (R, HIDDEN)
+    assert (out.double() - want).norm() / want.norm() < 5e-3
+    assert calls == ["enter", "latent", "latent", "cols", "cols"]

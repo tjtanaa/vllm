@@ -302,7 +302,11 @@ def _weight_stream(sp: _SPState, model) -> WeightStream | None:
             own = sp_shardq.shards(attn.mla_attn)
             if own is not None:
                 dsa[i] = own
-        if bits & 1 and isinstance(moe, lin.KimiMoE):
+        if (
+            bits & 1
+            and isinstance(moe, lin.KimiMoE)
+            and getattr(moe.experts, "_k3_sp_kept_tail", None) is None
+        ):
             down = moe.shared_experts.down_proj
             tail = moe.experts.routed_output_transform
             if (
@@ -319,6 +323,44 @@ def _weight_stream(sp: _SPState, model) -> WeightStream | None:
     if not proj and not dsa:
         return None
     return WeightStream(sp.side, sp.tp, sp.rank, sp.dev, proj, dsa)
+
+
+def _keep_tails(sp: _SPState, model) -> None:
+    """VLLM_K3_SP_KEEP_TAIL: gather [down_proj of the shared experts | up_proj of
+    the routed latent] whole, once, for every MoE layer. Collective, in the first
+    (eager) forward, so that the KV cache is sized with it."""
+    from vllm.models.kimi_k3.amd import linear as lin
+    from vllm.models.kimi_k3.amd.mega_moe import mega_moe_method
+
+    if not envs.VLLM_K3_SP_KEEP_TAIL:
+        return
+    n = size = 0
+    for layer in model.layers[model.start_layer : model.end_layer]:
+        moe = layer.mlp
+        if not isinstance(moe, lin.KimiMoE):
+            continue
+        tail, down = moe.experts.routed_output_transform, moe.shared_experts.down_proj
+        if (
+            tail is None
+            or mega_moe_method(moe.experts) is not None
+            or not _plain_bf16(down)
+            or tail.up_proj.weight.dtype != torch.bfloat16
+        ):
+            continue
+        d, u = down.weight, tail.up_proj.weight
+        kd = d.shape[1] * sp.world
+        whole = torch.empty(d.shape[0], kd + u.shape[1], dtype=d.dtype, device=sp.dev)
+        whole[:, :kd] = sp.tp.all_gather(d.contiguous(), dim=1)
+        whole[:, kd:] = sp.tp.all_gather(u.contiguous(), dim=0)
+        moe.experts._k3_sp_kept_tail = whole
+        n, size = n + 1, size + whole.numel() * 2
+    logger.info(
+        "Kimi-K3 sequence-parallel prefill: whole MoE tail weights kept for %d "
+        "layers, %.2f GiB, %d ranks.",
+        n,
+        size / 2**30,
+        sp.world,
+    )
 
 
 def _whole_weight(sp: _SPState, linear) -> torch.Tensor | None:
@@ -808,6 +850,9 @@ def _gathered_routed_latent(sp: _SPState, runner, y, topk_w, topk_ids, T: int):
 def _moe_tail(sp: _SPState, moe, runner, lat, x, ev_x, keep, rows, H, T, main):
     """Latent column reduce-scatter beside the shared experts, the latent
     RMSNorm and up_proj, and the reduce-scatter of the sum to own rows."""
+    kept = getattr(runner, "_k3_sp_kept_tail", None)
+    if kept is not None:
+        return _moe_tail_kept(sp, moe, runner, lat, x, ev_x, keep, rows, kept, main)
     if envs.VLLM_K3_SP_ROW_PROJ & 1:
         down = _whole_weight(sp, moe.shared_experts.down_proj)
         if down is not None:
@@ -955,6 +1000,44 @@ def _moe_tail_rows(
         out = sp.rows_gemm(act, rows, down, finish=finish)
     # Read on the side stream; the waits above ordered those reads.
     del keep, x, lat
+    return out
+
+
+def _moe_tail_kept(
+    sp: _SPState, moe, runner, lat, x, ev_x, keep, rows: int, whole, main
+) -> torch.Tensor:
+    """_moe_tail on own rows with the kept [down | up] weight: the latent
+    reduce-scatter by rows and then the columns of the shared experts' activation
+    cross the links beside gate_up, and one product makes the rows."""
+    R, N = rows // sp.world, lat.shape[1]
+    lat_own = torch.empty(R, N, dtype=torch.bfloat16, device=sp.dev)
+    # Every rank is here before the GEMM below starts, see _moe_tail_rows.
+    main.wait_event(
+        sp.on_side(lambda: sp.comm.rs_enter("p", rows * N, (R, _CHUNKS, N)))
+    )
+
+    def latent_rs(lat=lat):
+        for j in range(_CHUNKS):
+            part = lat[sp.chunk(j, rows)]
+            sp.comm.rs_chunk(part, "p", _CTAS_COLS, j, _CHUNKS, R, lat_own)
+
+    ev_lat = sp.on_side(latent_rs)
+    main.wait_event(ev_x[-1])
+    mlp = moe.shared_experts
+    act = mlp.act_fn(mlp.gate_up_proj(x)[0])
+    own: list[torch.Tensor] = []
+
+    def cols(act=act):
+        for j in range(_CHUNKS):
+            own[:] = [sp.comm.cols_chunk(act, "p", _CTAS_COLS, j, _CHUNKS, R)]
+
+    ev_cols = sp.on_side(cols)
+    main.wait_event(ev_lat)
+    normed = runner.routed_output_transform.norm(lat_own)
+    main.wait_event(ev_cols)
+    out = torch.mm(torch.cat([own[0], normed], dim=1), whole.t())
+    # Read on the side stream; the waits above ordered those reads.
+    del keep, x, lat, act
     return out
 
 
@@ -1152,6 +1235,7 @@ def forward(
         # be eager (the profile run's max-size batch), never under capture.
         mnbt = get_current_vllm_config().scheduler_config.max_num_batched_tokens
         _state = _SPState(cdiv(max(mnbt, rows), _ROW_ALIGN) * _ROW_ALIGN)
+        _keep_tails(_state, model)
         _state.stream = _weight_stream(_state, model)
     sp = _state
     sp.early = None
