@@ -8,7 +8,9 @@ the DSpark drafter's 8 x 7168 bf16 rows on MI355X. Here each rank pushes its
 partial rows into every rank's peer memory as low-latency words (a bf16 pair
 and the call's 32-bit epoch in one 64-bit store), then sums the TP ranks'
 words for its rows once every word carries the epoch: no barrier, one
-one-way trip.
+one-way trip. The wait has no limit, as in the other exchange kernels: a lost
+rank shows as a hang, never as a sum without its part (the target's logits and
+layer 0 pass through here too).
 
 Exactness: AITER's numerics, bitwise. The partials are summed in FP32 in rank
 order 0 .. tp - 1 and rounded to bf16, the residual added in FP32 (rounded to
@@ -40,7 +42,6 @@ logger = init_logger(__name__)
 
 MAX_ROWS = 16
 HIDDEN = 7168
-SPIN_MAX = 1 << 22
 
 
 @triton.jit
@@ -85,7 +86,6 @@ def _ll_ar_kernel(
     REGION: tl.constexpr,  # words a (parity, src) region
     HPP: tl.constexpr,  # H / 2 padded to a power of two
     NORM: tl.constexpr,
-    SPIN: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     HP: tl.constexpr = H // 2
@@ -114,11 +114,9 @@ def _ll_ar_kernel(
     m2 = jm[None, :] & (src >= 0)
     wv = tl.load(offs, mask=m2, other=0, cache_modifier=".cv")
     ok = tl.min(tl.min(tl.where(m2, ((wv >> 32) == flag).to(tl.int32), 1), 1), 0)
-    n = 0
-    while (ok == 0) & (n < SPIN):
+    while ok == 0:
         wv = tl.load(offs + _opaque0(), mask=m2, other=0, cache_modifier=".cv")
         ok = tl.min(tl.min(tl.where(m2, ((wv >> 32) == flag).to(tl.int32), 1), 1), 0)
-        n += 1
     # FP32 sum in rank order 0 .. TP - 1 (AITER's).
     acc_lo = tl.zeros([HPP], tl.float32)
     acc_hi = tl.zeros([HPP], tl.float32)
@@ -234,7 +232,6 @@ class LLAllReduce:
             REGION=self.region,
             HPP=4096,
             NORM=norm,
-            SPIN=SPIN_MAX,
             num_warps=16,
         )
 
@@ -274,7 +271,6 @@ def _ll_ag_kernel(
     ME: tl.constexpr,
     REGION: tl.constexpr,  # words a (parity, src) region
     CH: tl.constexpr,  # words a program
-    SPIN: tl.constexpr,
 ):
     p = tl.program_id(0)
     ep = tl.load(ep_ptr + p)
@@ -294,11 +290,9 @@ def _ll_ag_kernel(
     m2 = km[None, :] & (src >= 0)
     wv = tl.load(offs, mask=m2, other=0, cache_modifier=".cv")
     ok = tl.min(tl.min(tl.where(m2, ((wv >> 32) == flag).to(tl.int32), 1), 1), 0)
-    n = 0
-    while (ok == 0) & (n < SPIN):
+    while ok == 0:
         wv = tl.load(offs + _opaque0(), mask=m2, other=0, cache_modifier=".cv")
         ok = tl.min(tl.min(tl.where(m2, ((wv >> 32) == flag).to(tl.int32), 1), 1), 0)
-        n += 1
     r = (k // W).to(tl.int64)
     col = k % W
     dsto = (
@@ -365,7 +359,6 @@ class LLAllGather:
             ME=self.rank,
             REGION=self.region,
             CH=AG_CH,
-            SPIN=SPIN_MAX,
             num_warps=8,
         )
         return out.view(x.dtype).view(*x.shape[:-1], -1)
