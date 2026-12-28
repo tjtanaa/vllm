@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from array import array
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -81,6 +82,29 @@ class NewRequestData:
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
         )
+
+    def __getstate__(self) -> dict:
+        """Send long token lists to the workers as int32 arrays.
+
+        Pickling a list and reading it back costs far more than the array, once
+        per worker. Text requests of the V2 model runner only: it stages the ids
+        by reference, everything else may expect a list.
+        """
+        state = self.__dict__.copy()
+        ids, prompt = self.prefill_token_ids, self.prompt_token_ids
+        if (
+            type(ids) is list
+            and type(prompt) is list
+            and self.pooling_params is None
+            and self.prompt_is_token_ids is None
+            and not self.mm_features
+        ):
+            state["prefill_token_ids"] = packed = array("i", ids)
+            # The prompt again, plus the output so far if the request resumes.
+            state["prompt_token_ids"] = (
+                packed if len(ids) == len(prompt) else packed[: len(prompt)]
+            )
+        return state
 
     @property
     def prompt_len(self) -> int:
