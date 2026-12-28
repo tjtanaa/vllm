@@ -24,9 +24,9 @@ import torch
 
 from . import akr_config
 
-# Below this mean window (keys per row) aiter's single-launch top-k wins (kernel report:
-# 80 us floor of the four-launch select vs 68 us at a mean window of 42K).
-TOPK_MIN_MEAN_WINDOW = 60_000
+# Below this mean window (keys per row) aiter's single-launch top-k wins. Measured on
+# MI355X at 64 to 4096 rows: aiter is faster up to 4K keys, this one from 8K keys.
+TOPK_MIN_MEAN_WINDOW = 8192
 TOPK = 2048  # the Kimi-K3.1 indexer's top-k (vLLM's output width)
 
 
