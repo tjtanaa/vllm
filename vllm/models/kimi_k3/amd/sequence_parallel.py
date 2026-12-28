@@ -42,6 +42,7 @@ import torch
 from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.models.kimi_k3.amd.ops.weight_stream import Shard, WeightStream
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.ops import rocm_sp_shardq as sp_shardq
@@ -104,6 +105,9 @@ class _SPState:
             tp.device_group.group_name, self.rank, self.world, max_rows, self.dev
         )
         self.side = torch.cuda.Stream(priority=-1)
+        # Whole weights read from the peers (_weight_stream); None: kept on the GPU.
+        self.stream: WeightStream | None = None
+        self.layer = 0  # index of the running layer
         # rs_pipelined: 0 sums chunk j-1 right after its push, beside chunk j's
         # GEMM, instead of inside chunk j's push (after that GEMM).
         self.rs_pipelined_defer = (
@@ -244,18 +248,66 @@ class _Override:
         del self.module.forward
 
 
+def _plain_bf16(linear) -> bool:
+    return (
+        type(linear.quant_method).__name__ == "UnquantizedLinearMethod"
+        and getattr(linear, "bias", None) is None
+        and linear.weight.dtype == torch.bfloat16
+        and linear.weight.shape[1] % 64 == 0
+        and not envs.VLLM_BATCH_INVARIANT
+    )
+
+
+def _weight_stream(sp: _SPState, model) -> WeightStream | None:
+    """Streams the whole weights of the row projections and of ShardQ. None if
+    neither is on, or the stream is off: they are then gathered and kept."""
+    from vllm.models.kimi_k3.amd import linear as lin
+    from vllm.models.kimi_k3.amd.mega_moe import mega_moe_method
+
+    bits = envs.VLLM_K3_SP_ROW_PROJ
+    if not envs.VLLM_K3_SP_WEIGHT_STREAM or not (bits or envs.VLLM_K3_SP_SHARDQ):
+        return None
+    proj: dict[int, list[Shard]] = {}
+    dsa: dict[int, list[Shard]] = {}
+    for i, layer in enumerate(model.layers[model.start_layer : model.end_layer]):
+        if i == 0:
+            continue  # nothing runs before it: the path without whole weights
+        attn, moe, shards = layer.self_attn, layer.mlp, []
+        if isinstance(attn, lin.KimiK3DeltaAttention):
+            if bits & 2 and _plain_bf16(attn.o_proj):
+                shards.append(Shard("o_proj", attn.o_proj.weight, 1))
+        elif envs.VLLM_K3_SP_SHARDQ:
+            own = sp_shardq.shards(attn.mla_attn)
+            if own is not None:
+                dsa[i] = own
+        if bits & 1 and isinstance(moe, lin.KimiMoE):
+            down = moe.shared_experts.down_proj
+            tail = moe.experts.routed_output_transform
+            if (
+                tail is not None
+                and mega_moe_method(moe.experts) is None
+                and _plain_bf16(down)
+            ):
+                shards += [
+                    Shard("down", down.weight, 1),
+                    Shard("up", tail.up_proj.weight, 0),
+                ]
+        if shards:
+            proj[i] = shards
+    if not proj and not dsa:
+        return None
+    return WeightStream(sp.side, sp.tp, sp.rank, sp.dev, proj, dsa)
+
+
 def _whole_weight(sp: _SPState, linear) -> torch.Tensor | None:
-    """The whole BF16 weight of a row-parallel linear, gathered once by the first
-    (eager) forward, so the KV cache is sized with it. None: not supported."""
+    """The whole BF16 weight of a row-parallel linear: streamed, or gathered once
+    by the first (eager) forward, so the KV cache is sized with it. None: not
+    supported, or a step too small for the stream."""
+    if (stream := getattr(sp, "stream", None)) is not None:
+        return stream.proj(linear.weight)
     w = getattr(linear, "_k3_sp_whole", None)
     if w is None:
-        if (
-            type(linear.quant_method).__name__ != "UnquantizedLinearMethod"
-            or getattr(linear, "bias", None) is not None
-            or linear.weight.dtype != torch.bfloat16
-            or linear.weight.shape[1] % 64
-            or envs.VLLM_BATCH_INVARIANT
-        ):
+        if not _plain_bf16(linear):
             return None
         w = linear._k3_sp_whole = sp.tp.all_gather(linear.weight.contiguous(), dim=1)
     return w
@@ -650,6 +702,8 @@ def _moe(
         topk_indices_dtype=runner._quant_method.topk_indices_dtype,
     )
     mega = mega_moe_method(runner)
+    if mega is not None:
+        _pull_ahead(sp)
     if mega is not None and getattr(runner, "_k3_local_up", None) is not None:
         return _mega_moe_local(
             sp, moe, runner, mega, y, topk_w, topk_ids, rows, num_tokens, main
@@ -693,8 +747,10 @@ def _gathered_routed_latent(sp: _SPState, runner, y, topk_w, topk_ids, T: int):
         pb[:, o : o + n] = t.contiguous().view(torch.uint8).view(R, n)
         o += n
     gathered = sp.ag(packed, "p")
-    # The shared experts' input, gathered beside the routed experts.
+    # The shared experts' input, gathered beside the routed experts, and then the
+    # next layers' streamed weights.
     x, ev_x = sp.ag_async(y, "x")
+    _pull_ahead(sp)
     gb, o, parts = gathered.view(torch.uint8), 0, []
     for n in widths:
         parts.append(gb[:, o : o + n].contiguous())
@@ -780,7 +836,11 @@ def _moe_tail_rows(
     experts' gate_up, then down_proj (rows_gemm), RMSNorm and up_proj with whole
     weights. No reduce-scatter of the 7168 wide sum."""
     t = runner.routed_output_transform
-    up = getattr(runner, "_k3_sp_up_whole", None)
+    if (stream := getattr(sp, "stream", None)) is not None:
+        up = stream.proj(t.up_proj.weight)
+        assert up is not None  # streamed together with down
+    else:
+        up = getattr(runner, "_k3_sp_up_whole", None)
     if up is None:
         up = sp.tp.all_gather(t.up_proj.weight.contiguous(), dim=0)
         runner._k3_sp_up_whole = up
@@ -811,8 +871,14 @@ def _moe_tail_rows(
     return out
 
 
+def _pull_ahead(sp: _SPState) -> None:
+    if sp.stream is not None:
+        sp.stream.ahead(sp.layer)
+
+
 def _dense_mlp(sp: _SPState, mlp, y, rows: int) -> torch.Tensor:
     x = sp.ag(y)
+    _pull_ahead(sp)
     with _NoReduce(mlp.down_proj):
         partial = mlp(x)
     return sp.rs_rows(partial, rows)
@@ -968,8 +1034,11 @@ def forward(
         # be eager (the profile run's max-size batch), never under capture.
         mnbt = get_current_vllm_config().scheduler_config.max_num_batched_tokens
         _state = _SPState(cdiv(max(mnbt, rows), _ROW_ALIGN) * _ROW_ALIGN)
+        _state.stream = _weight_stream(_state, model)
     sp = _state
     sp.comm.begin_forward()
+    if sp.stream is not None:
+        sp.stream.begin_step(rows)
     assert rows <= sp.max_rows, (rows, sp.max_rows)
     R = rows // sp.world
     Cr = R // _CHUNKS
@@ -986,6 +1055,9 @@ def forward(
     for layer_idx, layer in enumerate(
         model.layers[model.start_layer : model.end_layer], start=model.start_layer
     ):
+        sp.layer = layer_idx - model.start_layer
+        if sp.stream is not None:
+            sp.stream.wait(sp.layer)
         h, residual, prefix_delta = _layer(
             sp, lin, layer, positions, h, residual, prefix_delta, T, rows
         )
@@ -1003,6 +1075,8 @@ def forward(
         out = model.norm(out, None)
     out = sp.ag(out)[:T]
     aux = aux_hidden_states.gather()
+    if sp.stream is not None:
+        sp.stream.end_step()
     if aux:
         return out, aux
     return out
