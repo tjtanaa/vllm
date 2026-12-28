@@ -35,6 +35,7 @@ from dataclasses import dataclass
 import torch
 
 from vllm.logger import init_logger
+from vllm.models.kimi_k3.amd import expert_placement
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 
@@ -347,6 +348,7 @@ class WeightStream:
             w = s.weight
             assert w.dtype == torch.bfloat16 and w.is_contiguous(), key
             _bc(w.shape[1])
+        expert_placement.addresses_taken("the weight stream")
         addresses = _peer_addresses([s.weight for s in all_.values()], tp)
         table = torch.tensor(addresses, dtype=torch.int64) // 32
         self.src = dict(zip(all_, table.to(dev)))
