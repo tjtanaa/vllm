@@ -66,9 +66,8 @@ def on(name: str) -> bool:
     from vllm import envs
 
     # These entries hardcode 656B KV or BF16 Q. The standard path handles
-    # 576B cache insertion and FP8 query preparation for ShardQ, including decode.
+    # FP8 query preparation for ShardQ, including decode.
     if (envs.VLLM_ROCM_MLA_FP8_KV or envs.VLLM_ROCM_DCP_SHARDQ) and name in (
-        "PROLOGUE",
         "QGATHER",
         "SPARSE_MLA",
     ):
@@ -796,6 +795,8 @@ def prologue_runtime_ok(
     why = None
     if kv_slots is None or ind_slots is None:
         why = "no slot mapping"
+    elif kv_cache.shape[-1] == 576 and w.mla_attn._k_scale_float != 1.0:
+        why = "576B KV records with a scale"
     elif (
         decode_tile_size(w.indexer.max_model_len, table_width, d["topk"], d["index_h"])
         < rows
