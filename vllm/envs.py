@@ -155,6 +155,7 @@ if TYPE_CHECKING:
     VLLM_SWA_FINE_GRAINED_PREFIX_HITS_LOG: bool = False
     VLLM_PREFILL_CADENCE_NO_ESCAPE: bool = False
     VLLM_PREFILL_ADMISSION_SHARE: float = 0.0
+    VLLM_PREFILL_MAX_WAIT_S: float = 0.0
     VLLM_PREFILL_HOLD_LOAD_AHEAD: bool = False
     VLLM_MAMBA_SKIP_CONNECTOR_BLOCK_STOPS: bool = False
     VLLM_ROCM_USE_AITER_LINEAR: bool = True
@@ -1471,6 +1472,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 disables it (default).
     "VLLM_PREFILL_ADMISSION_SHARE": lambda: float(
         os.getenv("VLLM_PREFILL_ADMISSION_SHARE", "0")
+    ),
+    # shortest_prefill_first: a prompt still in prefill this many seconds after
+    # its arrival goes before all others, oldest first. 0 disables it (default).
+    "VLLM_PREFILL_MAX_WAIT_S": lambda: float(
+        os.getenv("VLLM_PREFILL_MAX_WAIT_S", "0")
     ),
     # Mamba "align" mode with a KV connector: do not end prefill chunks at
     # scheduler-block (block size x DCP) boundaries when no state is kept there.

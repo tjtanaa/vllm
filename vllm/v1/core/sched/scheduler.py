@@ -1026,9 +1026,13 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
-            if reserved_prefill_tokens and (
-                request.num_prompt_tokens - request.num_computed_tokens
-                > shortest_waiting_prefill
+            if (
+                reserved_prefill_tokens
+                and (
+                    request.num_prompt_tokens - request.num_computed_tokens
+                    > shortest_waiting_prefill
+                )
+                and not self.shortest_prefill_first.overdue(request)
             ):
                 num_new_tokens = min(
                     num_new_tokens,

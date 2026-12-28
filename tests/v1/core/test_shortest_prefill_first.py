@@ -376,3 +376,44 @@ def test_ready_restore_finalizes_once_before_admission(admission_scheduler, case
                 "restored": 32,
             }
             finalize.assert_called_once_with(hot)
+
+
+@pytest.mark.cpu_test
+def test_overdue_prompts_go_first_oldest_first(monkeypatch):
+    now = 1000.0
+    monkeypatch.setattr(spf.time, "time", lambda: now)
+
+    def aged(request_id, size, age):
+        r = _req(request_id, num_tokens=size)
+        r.arrival_time = now - age
+        return r
+
+    reqs = [aged("a", 100, 5), aged("b", 9000, 80), aged("c", 50, 1)]
+    reqs += [aged("d", 5000, 95), aged("unknown", 10, 99)]
+    order = _order(dict.fromkeys("abcd", 0))
+    running, _, waiting = _reorder(order, running=reqs[:4], waiting=reqs)
+    assert running == ["c", "a", "d", "b"]
+    assert waiting == ["c", "a", "d", "b", "unknown"]
+
+    monkeypatch.setenv("VLLM_PREFILL_MAX_WAIT_S", "75")
+    order = _order(dict.fromkeys("abcd", 0))
+    running, _, waiting = _reorder(order, running=reqs[:4], waiting=reqs)
+    assert running == ["d", "b", "c", "a"]
+    assert waiting == ["d", "b", "c", "a", "unknown"]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("overdue", [False, True])
+def test_overdue_running_prefill_ignores_the_reserve(
+    admission_scheduler, monkeypatch, overdue
+):
+    sched = admission_scheduler(True)
+    sched.shortest_prefill_first.max_wait_s = 75.0
+    long = _admission_request("long", 7, 1000, 1.0)
+    sched.add_request(long)
+    sched.schedule()
+    sched.add_request(_admission_request("short", 8, 16, 2.0))
+    now = 100.0 if overdue else 3.0
+    monkeypatch.setattr(spf.time, "time", lambda: now)
+    out = sched.schedule()
+    assert ("short" in out.num_scheduled_tokens) is not overdue

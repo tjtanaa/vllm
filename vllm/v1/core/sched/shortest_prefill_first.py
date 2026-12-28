@@ -20,10 +20,12 @@ An optional estimator supplies bounded read-only hints for fresh requests;
 the scheduler may then explicitly request a shared admission reservation.
 """
 
+import time
 from collections.abc import Callable, Iterable, MutableSequence
 from itertools import islice
 from typing import TYPE_CHECKING
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue
 from vllm.v1.request import Request, RequestStatus
@@ -71,6 +73,7 @@ class ShortestPrefillFirstOrder:
         self.connector = connector
         self.estimate_remaining = estimate_remaining
         self._waiting_estimates: dict[str, int | None] = {}
+        self.max_wait_s = envs.VLLM_PREFILL_MAX_WAIT_S
         logger.info("Shortest-prefill-first ordering ACTIVE (window=%d)", WINDOW)
 
     @staticmethod
@@ -98,6 +101,23 @@ class ShortestPrefillFirstOrder:
             return None
         return request.num_tokens - min(hit, request.num_tokens - 1)
 
+    def overdue(self, request: Request) -> bool:
+        """Whether the request has waited longer than VLLM_PREFILL_MAX_WAIT_S."""
+        return 0 < self.max_wait_s < time.time() - request.arrival_time
+
+    def _overdue_first(self, key):
+        """`key`, with overdue requests before all others, oldest first."""
+        if self.max_wait_s <= 0:
+            return key
+
+        def by_age(request: Request):
+            k = key(request)
+            if k is None:
+                return None
+            return (0, request.arrival_time) if self.overdue(request) else (1, k)
+
+        return by_age
+
     @staticmethod
     def _sort_list(requests: MutableSequence[Request], key) -> None:
         reordered = _sorted_slots(list(requests), key)
@@ -121,12 +141,14 @@ class ShortestPrefillFirstOrder:
         waiting_queues: tuple[FCFSRequestQueue, ...],
     ) -> None:
         self._waiting_estimates.clear()
-        self._sort_list(running, self._running_key)
+        self._sort_list(running, self._overdue_first(self._running_key))
         if len(kv_holding_waiting) > 1:
-            self._sort_queue(kv_holding_waiting, self._holding_key, None)
+            self._sort_queue(
+                kv_holding_waiting, self._overdue_first(self._holding_key), None
+            )
         for queue in waiting_queues:
             if len(queue) > 1:
-                self._sort_queue(queue, self._waiting_key, WINDOW)
+                self._sort_queue(queue, self._overdue_first(self._waiting_key), WINDOW)
 
     def admission_reserve(
         self,
