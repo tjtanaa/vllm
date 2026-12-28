@@ -82,6 +82,11 @@ def _aiter_schedule(starts, ends, width):
     return batches, schedule, num_ctas
 
 
+def _max_logits_bytes():
+    """Largest logits tile. The amd-kernels scorer and top-k address 2 GiB."""
+    return 2 * 1024**3 if akr.score_on() else 1024**3
+
+
 def _prepare_chunk(chunk, world, rank, interleave, out_width=akr.TOPK):
     device = chunk.cu_seq_lens.device
     pages = triton.cdiv(chunk.total_seq_lens, 64)
@@ -98,9 +103,15 @@ def _prepare_chunk(chunk, world, rank, interleave, out_width=akr.TOPK):
     per_rank = triton.cdiv(chunk.token_end - chunk.token_start, world)
     first = chunk.token_start + rank * per_rank
     last = min(first + per_rank, chunk.token_end)
-    row_chunk = max(1, min(8192, (1024**3 - 1) // (4 * width)))
+    # A launch has a fixed cost: cut the rows into the fewest tiles of about equal size.
+    limit = _max_logits_bytes() if use_topk else min(1024**3, _max_logits_bytes())
+    row_chunk = max(1, min(8192, (limit - 128) // (4 * width)))
     if row_chunk >= 128:
         row_chunk = row_chunk // 128 * 128
+    tiles = triton.cdiv(max(last - first, 1), row_chunk)
+    if tiles > 1:
+        # 8 rows: one workgroup of the scorer.
+        row_chunk = min(row_chunk, triton.cdiv(triton.cdiv(last - first, tiles), 8) * 8)
     queries = []
     for start in range(first, last, row_chunk):
         end = min(start + row_chunk, last)
@@ -221,22 +232,24 @@ def prefill_workspace_bytes(max_keys, max_reqs, world, interleave):
     """Peak prefill scratch of one chunk holding at most ``max_keys`` keys.
 
     The indexer builder caps each chunk's keys at its prefill buffer size and
-    _prepare_chunk keeps each logits tile under 1 GiB. Staging holds the local
-    packed keys, their DCP all-gather and the restored pages at once; a rank's
+    _prepare_chunk keeps each logits tile under `_max_logits_bytes`. Staging holds the
+    local packed keys, their DCP all-gather and the restored pages at once; a rank's
     share exceeds an even split by at most one interleave run per request.
     """
     pages = triton.cdiv(max_keys, 64) * 64
     # The amd_kernels top-k keeps its candidate lists in a persistent scratch buffer.
-    extra = akr.topk_workspace_bytes(max_keys) if akr.topk_on() else 0
+    extra = (
+        akr.topk_workspace_bytes(max_keys, _max_logits_bytes()) if akr.topk_on() else 0
+    )
     if world == 1:
-        return 1024**3 + 68 * (max_keys + pages) + extra
+        return _max_logits_bytes() + 68 * (max_keys + pages) + extra
     local = triton.cdiv(max_keys, world) + max_reqs * interleave
-    return 1024**3 + 68 * ((world + 1) * local + pages) + extra
+    return _max_logits_bytes() + 68 * ((world + 1) * local + pages) + extra
 
 
 def prefill_shared_workspace_bytes(max_keys):
     # get_simultaneous aligns the three views to 256 bytes.
-    return 1024**3 + 68 * triton.cdiv(max_keys, 64) * 64 + 512
+    return _max_logits_bytes() + 68 * triton.cdiv(max_keys, 64) * 64 + 512
 
 
 def _shared_prefill_scratch(chunk_plans, dtype):
