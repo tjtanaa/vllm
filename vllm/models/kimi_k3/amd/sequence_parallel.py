@@ -1010,7 +1010,8 @@ def _moe_tail_kept(
 ) -> torch.Tensor:
     """_moe_tail on own rows with the kept [down | up] weight: the latent
     reduce-scatter by rows and then the columns of the shared experts' activation
-    cross the links beside gate_up, and one product makes the rows."""
+    cross the links beside gate_up, and one product makes the rows (two when the
+    next layer takes its input in halves)."""
     R, N = rows // sp.world, lat.shape[1]
     lat_own = torch.empty(R, N, dtype=torch.bfloat16, device=sp.dev)
     # Every rank is here before the GEMM below starts, see _moe_tail_rows.
@@ -1037,7 +1038,15 @@ def _moe_tail_kept(
     main.wait_event(ev_lat)
     normed = runner.routed_output_transform.norm(lat_own)
     main.wait_event(ev_cols)
-    out = torch.mm(torch.cat([own[0], normed], dim=1), whole.t())
+    inputs = torch.cat([own[0], normed], dim=1)
+    if (early := sp.early) is None:
+        out = torch.mm(inputs, whole.t())
+    else:
+        out = torch.empty(R, whole.shape[0], dtype=torch.bfloat16, device=sp.dev)
+        for j in range(_CHUNKS):
+            r = slice(j * (R // _CHUNKS), (j + 1) * (R // _CHUNKS))
+            torch.mm(inputs[r], whole.t(), out=out[r])
+            early.add(j, r, out[r])
     # Read on the side stream; the waits above ordered those reads.
     del keep, x, lat, act
     return out

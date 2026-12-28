@@ -105,9 +105,10 @@ def test_moe_tail_matches_reference(monkeypatch, inter, method):
         assert runner._k3_sp_up_proj.untyped_storage().data_ptr() == storage
 
 
-def test_kept_tail_matches_reference(monkeypatch):
-    """One product on own rows with the kept [down | up] weight, at every step
-    size: no stream object takes part."""
+@pytest.mark.parametrize("early", [False, True])
+def test_kept_tail_matches_reference(monkeypatch, early):
+    """Own rows with the kept [down | up] weight, at every step size: no stream
+    object takes part. early: in halves, each handed to the next layer's input."""
     from vllm.models.kimi_k3.amd import sequence_parallel as S
 
     monkeypatch.setenv("VLLM_K3_SP_ROW_PROJ", "3")
@@ -128,7 +129,13 @@ def test_kept_tail_matches_reference(monkeypatch):
         calls.append("cols")
         return own_act
 
+    halves: list[torch.Tensor] = []
     sp = _FakeSP(None)
+    sp.early = (
+        SimpleNamespace(add=lambda j, r, part: halves.append(part.clone()))
+        if early
+        else None
+    )
     sp.comm = SimpleNamespace(
         rs_enter=lambda *a: calls.append("enter"),
         rs_chunk=rs_chunk,
@@ -162,3 +169,6 @@ def test_kept_tail_matches_reference(monkeypatch):
     assert out.shape == (R, HIDDEN)
     assert (out.double() - want).norm() / want.norm() < 5e-3
     assert calls == ["enter", "latent", "latent", "cols", "cols"]
+    assert len(halves) == 2 * early
+    if early:
+        assert torch.equal(torch.cat(halves), out)
