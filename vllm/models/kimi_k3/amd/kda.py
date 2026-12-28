@@ -47,7 +47,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import is_weights_pre_processed, set_weight_attrs
-from vllm.models.kimi_k3.amd import akr_kda, akr_kda_prefill
+from vllm.models.kimi_k3.amd import akr_kda, akr_kda_mixed, akr_kda_prefill
 from vllm.models.kimi_k3.amd.kda_metadata import (
     PREFILL_CONV_BLOCK_M,
     KimiK3ROCmKDABackend,
@@ -555,6 +555,23 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     recurrent_state,
                     m,
                     num_accepted_tokens,
+                    core_attn_out,
+                )
+            ):
+                return
+            if (
+                proj is not None
+                and f_a is not None
+                and akr_kda_mixed.try_mixed(
+                    self,
+                    m,
+                    proj,
+                    mixed_qkv,
+                    f_a,
+                    beta,
+                    g2,
+                    conv_state,
+                    recurrent_state,
                     core_attn_out,
                 )
             ):

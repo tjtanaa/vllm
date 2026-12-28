@@ -12,8 +12,8 @@ Constraints (any failure falls back to the stock path before anything is written
 - The entry serves the call (`kda_prefill_unsupported_reason`: the (heads, head_dim) of
   the recurrent state, bf16 activations, fp32 state, a row stride of the in_proj output
   divisible by 8, the gate / state / index layouts).
-- No spec-decode rows in the batch (`spec_sequence_masks is None`): a mixed prefill +
-  spec-verify step takes the stock path.
+- No spec-decode rows in the batch (`spec_sequence_masks is None`): `akr_kda_mixed`
+  serves a mixed prefill + spec-verify step.
 - A mixed step (length-1 decodes first, then prefills) needs at least
   `MIXED_MIN_PREFILL_TOKENS` prefill tokens; below that it takes the stock path (see
   the constant).
