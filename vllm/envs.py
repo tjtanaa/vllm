@@ -263,6 +263,7 @@ if TYPE_CHECKING:
     VLLM_K3_SP_EARLY_INPUT: bool = True
     VLLM_K3_SP_COLS_NEXT_LOAD: bool = True
     VLLM_K3_SP_PACK_FIELDS: bool = True
+    VLLM_K3_SP_DRAFT_OWN_ROWS: bool = False
     VLLM_K3_FUSED_INDEXER_PREP: bool = True
     VLLM_K3_INDEXER_SAMPLED_TOPK: bool = True
     VLLM_K3_INDEXER_LOGITS: bool = True
@@ -2048,6 +2049,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the kernels of their all-gather instead of by eight copies.
     "VLLM_K3_SP_PACK_FIELDS": lambda: bool(
         int(os.getenv("VLLM_K3_SP_PACK_FIELDS", "1"))
+    ),
+    # With VLLM_K3_SP_PREFILL and a DSpark drafter: project the target's auxiliary
+    # hidden states on own rows and gather the result, instead of gathering every
+    # state. Keeps the drafter's whole context projection (514 MB a GPU).
+    "VLLM_K3_SP_DRAFT_OWN_ROWS": lambda: bool(
+        int(os.getenv("VLLM_K3_SP_DRAFT_OWN_ROWS", "0"))
     ),
     # Kimi-K3.1 MXFP4 indexer on ROCm: fold the key LayerNorm and the top-k
     # -1 fill into the key quantize/store launch, and the FP32 head weight

@@ -1240,6 +1240,12 @@ class _AuxHiddenStates:
         return result
 
 
+def gather_rows(own: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    """Own rows of the last forward's batch -> its first num_tokens token rows."""
+    assert _state is not None
+    return _state.ag(own)[:num_tokens]
+
+
 def forward(
     model: "KimiLinearModel",
     input_ids: torch.Tensor | None,
@@ -1311,7 +1317,10 @@ def forward(
     if lin.akr_final.applied(model):  # compute_logits skips the final norm then
         out = model.norm(out, None)
     out = sp.ag(out)[:T]
-    aux = aux_hidden_states.gather()
+    if getattr(model, "_k3_sp_aux_own_rows", False):
+        aux = aux_hidden_states.shards  # the drafter gathers: gather_rows
+    else:
+        aux = aux_hidden_states.gather()
     if sp.stream is not None:
         sp.stream.end_step()
     if aux:

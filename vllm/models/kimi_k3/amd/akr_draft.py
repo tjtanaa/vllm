@@ -54,6 +54,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.models.kimi_k3.amd import (
     akr_config,
@@ -157,7 +158,7 @@ class ContextProj:
         self.comm = lib.linear_gather_comm(r, g.cpu_group, device, n_shard=n_shard, k=k)
         self.hidden, self.k = w.shape
         self.num_aux = self.k // self.hidden
-        self.norm_weight = norm.weight
+        self.norm, self.norm_weight = norm, norm.weight
         self.eps = float(norm.variance_epsilon)
         # rows the kernel does not take: normed as the kernel's (the precompute's
         # stock norm for the release; the preview's combine already norms)
@@ -167,6 +168,9 @@ class ContextProj:
             else _identity
         )
         self._model = model.model
+        # The whole projection weight, kept for prefill steps whose aux states
+        # arrive as own rows (`_own_rows_target`).
+        self.whole: torch.Tensor | None = None
         # The graph staging holds one packed slot per kernel call of the largest
         # graph: slot c holds rows [256 c, 256 (c + 1)). All slots are packed before
         # the replay and read in it, so one slot cannot serve every call. A slot is
@@ -240,6 +244,18 @@ class ContextProj:
         rows = end - start
         self._pack([h[start:end] for h in aux], self.tmp_stage, rows)
         self._gather(self.tmp_stage, rows, out)
+
+    def combine_own_rows(
+        self, aux: list[torch.Tensor], start: int, end: int, out: torch.Tensor
+    ) -> None:
+        """combine_rows for aux states that hold this rank's rows only: every rank
+        projects its rows with the whole weight and one all-gather follows."""
+        from vllm.models.kimi_k3.amd.sequence_parallel import gather_rows
+
+        assert self.whole is not None
+        x = torch.mm(torch.cat(aux, dim=-1), self.whole.t())
+        x = self.post_norm(x) if self.norm_in_precompute else self.norm(x)
+        out.copy_(gather_rows(x, end)[start:])
 
     def reason(self, device: torch.device) -> str | None:
         """The entries' reasons for the largest call (CTX_MAX_ROWS rows)."""
@@ -345,6 +361,20 @@ def _free_stock_weight(model) -> int:
     freed = w.numel() * w.element_size()
     w.data = w.data.new_empty((0, w.shape[1]))
     return freed
+
+
+def _own_rows_target(target_model, ctx: ContextProj):
+    """The target's layer stack if its sequence-parallel prefill can hand over the
+    aux hidden states as own rows (VLLM_K3_SP_DRAFT_OWN_ROWS), else None."""
+    if not (envs.VLLM_K3_SP_PREFILL and envs.VLLM_K3_SP_DRAFT_OWN_ROWS):
+        return None
+    for m in target_model.modules() if target_model is not None else ():
+        layers = getattr(m, "aux_hidden_state_layers", None)
+        if layers and hasattr(m, "start_layer"):
+            # The embedding (layer 0) would be an aux state with all rows.
+            ok = len(layers) == ctx.num_aux and m.start_layer not in layers
+            return m if ok else None
+    return None
 
 
 def _context_proj(spec, model) -> ContextProj | None:
@@ -754,7 +784,12 @@ def setup(spec, target_model) -> None:
                 ctx.install()
                 spec._akr_ctx = ctx
                 _drop_stock_staging(spec)
-                freed = _free_stock_weight(model)
+                own = _own_rows_target(target_model, ctx)
+                if own is not None:
+                    own._k3_sp_aux_own_rows = True
+                    ctx.whole = _ctx_modules(model)[0].weight.data
+                    logger.info("Drafter context projection on own rows (SP prefill).")
+                freed = 0 if own is not None else _free_stock_weight(model)
                 akr_nonlayer.installed("CTXPROJ")
                 logger.info(
                     "amd_kernels drafter: sharded context projection (+%.0f MB a "
@@ -792,6 +827,14 @@ def store_hidden_states(
     if ctx is None:
         return False
     aux = aux_hidden_states
+    if aux and ctx.whole is not None and aux[0].shape[0] < last_hidden_states.shape[0]:
+        # own rows of a sequence-parallel prefill
+        if not (num_graph_tokens and spec._aux_staging is not None):
+            ctx.combine_own_rows(aux, 0, num_tokens, spec.hidden_states[:num_tokens])
+            return True
+        from vllm.models.kimi_k3.amd.sequence_parallel import gather_rows
+
+        aux = [gather_rows(h, num_tokens) for h in aux]
     packed = bool(aux) and len(aux) == ctx.num_aux
     start = 0
     if num_graph_tokens and spec._aux_staging is not None:
