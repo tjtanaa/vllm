@@ -47,7 +47,12 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import is_weights_pre_processed, set_weight_attrs
-from vllm.models.kimi_k3.amd import akr_kda, akr_kda_mixed, akr_kda_prefill
+from vllm.models.kimi_k3.amd import (
+    akr_kda,
+    akr_kda_mixed,
+    akr_kda_prefill,
+    kda_in_core,
+)
 from vllm.models.kimi_k3.amd.kda_metadata import (
     PREFILL_CONV_BLOCK_M,
     KimiK3ROCmKDABackend,
@@ -414,6 +419,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         # amd_kernels kda route: spec-only decode runs f_b + conv + recurrence + norm
         # in one launch (g1 is then only computed for batches that take the stock path).
         self._akr_decode = not self.use_recoverssm and akr_kda.setup(self)
+        # in_proj + that launch as one, from 113 rows
+        self._kda_in_core = kda_in_core.setup(self)
 
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -451,6 +458,10 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor | QuantizedActivation,
         positions: torch.Tensor,
     ) -> torch.Tensor:
+        if self._kda_in_core:
+            joined = kda_in_core.step(self, hidden_states)
+            if joined is not None:
+                return self.o_proj(joined.flatten(1))[0]
         projected_qkvgfab = self.in_proj_qkvgfab(hidden_states)[0]
         num_tokens = projected_qkvgfab.shape[0]
 
