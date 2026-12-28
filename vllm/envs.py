@@ -156,6 +156,7 @@ if TYPE_CHECKING:
     VLLM_PREFILL_CADENCE_NO_ESCAPE: bool = False
     VLLM_PREFILL_ADMISSION_SHARE: float = 0.0
     VLLM_PREFILL_HOLD_LOAD_AHEAD: bool = False
+    VLLM_MAMBA_SKIP_CONNECTOR_BLOCK_STOPS: bool = False
     VLLM_ROCM_USE_AITER_LINEAR: bool = True
     VLLM_ROCM_USE_AITER_LINEAR_HIPBMM: bool = False
     VLLM_ROCM_USE_AITER_MOE: bool = True
@@ -1464,6 +1465,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 disables it (default).
     "VLLM_PREFILL_ADMISSION_SHARE": lambda: float(
         os.getenv("VLLM_PREFILL_ADMISSION_SHARE", "0")
+    ),
+    # Mamba "align" mode with a KV connector: do not end prefill chunks at
+    # scheduler-block (block size x DCP) boundaries when no state is kept there.
+    "VLLM_MAMBA_SKIP_CONNECTOR_BLOCK_STOPS": lambda: (
+        os.getenv("VLLM_MAMBA_SKIP_CONNECTOR_BLOCK_STOPS", "0").lower()
+        in ("true", "1")
     ),
     # Local prefill cadence: while prefill is held, pass over waiting requests
     # that must compute, so that async KV loads behind them start in the hold
