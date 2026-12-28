@@ -194,6 +194,8 @@ def enter(ml, q: torch.Tensor, md, q_rep, quant_key) -> torch.Tensor:
         and not ml._use_sparse_mha(md)
         and hasattr(impl, "sparse_dcp_prefill_kvgather")
         and impl.use_dcp_prefill_kvgather(md, T)
+        # Contexts too long for one gather buffer: the normal path splits them.
+        and getattr(md, "_dcp_kvgather_groups", None) is None
     )
     r = dict(st=st, nd=nd, T=T, fast=fast, done=False)
     h, qk = q.shape[1], q.shape[2]
@@ -300,6 +302,9 @@ def leave(ml, output: torch.Tensor) -> None:
     if not r["fast"]:
         T = r["T"]
         g = _gate(layer, output[:T], st["x"][:T])
+        # A graph replay runs its own collectives without the host state that
+        # lets a reduce-scatter skip its entry barrier.
+        st["sp"].comm.begin_forward()
         out.copy_(st["sp"].rs_rows(F.linear(g, layer.o_proj.weight), st["rows"]))
         return
     if not r["done"]:
