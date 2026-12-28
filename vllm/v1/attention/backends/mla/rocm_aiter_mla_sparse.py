@@ -47,6 +47,7 @@ from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
 )
 from vllm.v1.attention.ops import rocm_sp_shardq as sp_shardq
+from vllm.v1.attention.ops import rocm_sp_topk_gather as sp_topk_gather
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_sparse_attn_decode_bf16,
     rocm_sparse_attn_prefill,
@@ -1666,6 +1667,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         """Sparse MLA for prefill rows under DCP without query gather or
         output all-to-all: all-gather the prefill requests' packed KV rows
         (one collective), then attend with this rank's heads only."""
+        sp_topk_gather.wait()
         md = attn_metadata
         w = self.dcp_world_size
         n_req = md.num_prefills
@@ -1832,6 +1834,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         attn_metadata: ROCMAiterMLASparseMetadata,
         layer: AttentionLayer,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        sp_topk_gather.wait()
         # NOTE(lucas): for the sparse FlashMLA kernels the kernels want to use
         # MQA 576/512 approach for both prefill and decode
 
@@ -2092,6 +2095,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         sparse-MLA kernel then runs this rank's token slice with every head, so
         no DCP LSE reduction or output combine remains.
         """
+        sp_topk_gather.wait()
         from vllm.v1.attention.ops.shardq import shard_q, unshard_out
 
         shardq = attn_metadata.shardq

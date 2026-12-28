@@ -609,16 +609,27 @@ def prefill_chunks(
     weight_scale,
     shared_workspace=False,
     own_rows=None,
+    beside=False,
 ):
     """Reuse each request set's keys and exchange all query chunks together.
 
     With `own_rows` ([a, b) token ranges) only these rows of `out` are selected,
-    all on this rank, and nothing is exchanged."""
+    all on this rank, and nothing is exchanged. beside: the exchange may still run
+    on the side stream on return (sp_topk_gather)."""
     if not shared_workspace:
         from . import fp4_indexer_one_launch as one_launch
 
         if one_launch.serves(metadata, out) and one_launch.prefill_one_launch(
-            q, weights, cache, out, metadata, world, interleave, weight_scale, own_rows
+            q,
+            weights,
+            cache,
+            out,
+            metadata,
+            world,
+            interleave,
+            weight_scale,
+            own_rows,
+            beside,
         ):
             return
     if own_rows is not None and (metadata.own is None or metadata.own[0] != own_rows):

@@ -248,6 +248,7 @@ if TYPE_CHECKING:
     VLLM_K3_SP_ROW_PROJ: int = 0
     VLLM_K3_SP_WEIGHT_STREAM: bool = True
     VLLM_K3_SP_KEEP_TAIL: bool = False
+    VLLM_K3_SP_TOPK_GATHER_BESIDE: bool = False
     VLLM_K3_SP_DSA_STREAM_MIN_ROWS: int = 1024
     VLLM_ROCM_K31_MEGA_MOE_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR: int = 0
@@ -1954,6 +1955,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rows, also those too small for the stream. Independent of bit 1 of
     # VLLM_K3_SP_ROW_PROJ.
     "VLLM_K3_SP_KEEP_TAIL": lambda: bool(int(os.getenv("VLLM_K3_SP_KEEP_TAIL", "0"))),
+    # Sequence-parallel prefill: exchange the DSA top-k rows on the side stream,
+    # beside the query projections (steps whose rows are not ShardQ's).
+    "VLLM_K3_SP_TOPK_GATHER_BESIDE": lambda: bool(
+        int(os.getenv("VLLM_K3_SP_TOPK_GATHER_BESIDE", "0"))
+    ),
     # Padded rows a rank from which ShardQ's weights are streamed (the o_proj and
     # tail weights: 1024). 896 also streams them in the 7168 token step of 8 GPUs.
     "VLLM_K3_SP_DSA_STREAM_MIN_ROWS": lambda: int(

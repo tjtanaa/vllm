@@ -47,6 +47,7 @@ from vllm.models.kimi_k3.amd.ops.weight_stream import Shard, WeightStream
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.ops import rocm_sp_shardq as sp_shardq
+from vllm.v1.attention.ops import rocm_sp_topk_gather as sp_topk_gather
 
 if TYPE_CHECKING:
     from vllm.models.kimi_k3.amd.linear import KimiLinearModel
@@ -1122,10 +1123,12 @@ def _layer(
     o_fwd = sp_shardq.o_proj_forward(
         shardq, o_proj_forward(sp, attn.o_proj, rows, result), attn.o_proj, result
     )
+    sp_topk_gather.enter_layer(sp.side)
     try:
         with override_in, _Override(attn.o_proj, o_fwd):
             layer._run_self_attn(positions, x_all[:T] if in_proj is not None else x_all)
     finally:
+        sp_topk_gather.leave_layer()
         sp_shardq.end()
     (hidden,) = result
     del x_all, early

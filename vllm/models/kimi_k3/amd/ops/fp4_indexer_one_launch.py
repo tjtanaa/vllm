@@ -21,6 +21,7 @@ import torch
 from vllm.distributed.parallel_state import get_dcp_group
 from vllm.logger import init_logger
 from vllm.triton_utils import triton
+from vllm.v1.attention.ops import rocm_sp_topk_gather as sp_topk_gather
 
 from .. import akr_indexer_prefill as akr
 from .fp4_indexer import quantize_queries
@@ -172,7 +173,16 @@ def serves(metadata, out) -> bool:
 
 
 def prefill_one_launch(
-    q, weights, cache, out, metadata, world, interleave, weight_scale, own_rows=None
+    q,
+    weights,
+    cache,
+    out,
+    metadata,
+    world,
+    interleave,
+    weight_scale,
+    own_rows=None,
+    beside=False,
 ) -> bool:
     """False, with nothing done, if the step has to go chunk by chunk."""
     from amd_kernels.indexer.mxfp4_indexer_common import (
@@ -226,11 +236,19 @@ def prefill_one_launch(
     if own_rows is not None:
         out.index_copy_(0, geometry.rows, mine)
         return True
-    gathered = get_dcp_group().all_gather(mine, dim=0) if world > 1 else mine
-    gathered = gathered.view(world, total, -1)
-    offset = 0
-    for start, end, per_rank, padded in geometry.spans:
-        rows = gathered[:, offset : offset + per_rank].reshape(-1, out.shape[1])
-        out[start:end].copy_(rows[: end - start])
-        offset += padded
+
+    def exchange():
+        gathered = get_dcp_group().all_gather(mine, dim=0) if world > 1 else mine
+        gathered = gathered.view(world, total, -1)
+        offset = 0
+        for start, end, per_rank, padded in geometry.spans:
+            rows = gathered[:, offset : offset + per_rank].reshape(-1, out.shape[1])
+            out[start:end].copy_(rows[: end - start])
+            offset += padded
+
+    # A mixed step writes and merges decode rows of `out` right after this.
+    if beside and world > 1:
+        sp_topk_gather.start(exchange, mine)
+    else:
+        exchange()
     return True

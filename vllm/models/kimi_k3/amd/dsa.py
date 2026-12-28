@@ -54,6 +54,7 @@ from vllm.v1.attention.backends.mla import indexer as v32_indexer
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
 from vllm.v1.attention.ops import rocm_sp_shardq as sp_shardq
+from vllm.v1.attention.ops import rocm_sp_topk_gather as sp_topk_gather
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     indexer_k_quant_and_cache_triton,
     rocm_aiter_sparse_attn_indexer,
@@ -360,6 +361,7 @@ def _fp4_indexer(
     q_scales: torch.Tensor | None = None,
     q_weights: torch.Tensor | None = None,
     shardq_layer_name: str = "",
+    exchange_beside: bool = False,
 ) -> None:
     metadata = get_forward_context().attn_metadata
     shared_prefill_workspace = bool(shardq_layer_name) or envs.VLLM_ROCM_MLA_FP8_KV
@@ -454,6 +456,7 @@ def _fp4_indexer(
                 weight_scale,
                 shared_workspace=shared_prefill_workspace,
                 own_rows=own_rows,
+                beside=exchange_beside and not m.num_decodes,
             )
     if m.num_decodes:
         decode = m.decode
@@ -575,6 +578,7 @@ def _fp4_indexer_fake(
     q_scales: torch.Tensor | None = None,
     q_weights: torch.Tensor | None = None,
     shardq_layer_name: str = "",
+    exchange_beside: bool = False,
 ) -> None:
     return
 
@@ -820,6 +824,7 @@ class KimiK3DSAIndexer(nn.Module):
                 k_norm.bias if fuse_norm else None,
                 k_norm.eps if fuse_norm else 0.0,
                 shardq_layer_name=self.shardq_layer_name,
+                exchange_beside=sp_topk_gather.wanted(),
             )
             return self.topk_indices_buffer
         index_k = self.k_index_norm(index_k)
