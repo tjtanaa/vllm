@@ -113,20 +113,23 @@ def _kvgather_rows_kernel(
     Out,
     d0,
     rank_rows,
-    lloc,
+    Start,
     il,
     w,
     K: tl.constexpr,
     B: tl.constexpr,
 ):
-    """Global top-k position -> row of the DCP-gathered KV buffer (-1 kept)."""
+    """Global top-k position -> row of the DCP-gathered KV buffer (-1 kept).
+
+    Start[r] is the first row of request r in every rank's part.
+    """
     t = tl.program_id(0)
     j = tl.program_id(1) * B + tl.arange(0, B)
     m = j < K
     p = tl.load(Pos + t * pos_stride + j, mask=m, other=-1).to(tl.int64)
-    r = (tl.load(Req + t) - d0).to(tl.int64)
+    r = tl.maximum(tl.load(Req + t) - d0, 0)
     owner, lp = dcp_global_to_local_index(p, w, il)
-    row = owner * rank_rows + r * lloc + lp
+    row = owner * rank_rows + tl.load(Start + r) + lp
     tl.store(Out + t * K + j, tl.where(p >= 0, row, -1).to(tl.int32), mask=m)
 
 
@@ -687,6 +690,9 @@ class ROCMAiterMLASparseMetadata(SparseMLACommonMetadata):
     paged_kv_indptr: torch.Tensor | None = None
     attn_out_dtype: torch.dtype | None = None
 
+    # Host copy of the prefill requests' context lengths.
+    prefill_seq_lens: tuple[int, ...] = ()
+
     # Per-token page ids, cached on first use by the DCP score-only path.
     _dcp_token_pages: torch.Tensor | None = None
 
@@ -704,30 +710,34 @@ class ROCMAiterMLASparseMetadata(SparseMLACommonMetadata):
     reduce_partial_map: torch.Tensor | None = None
 
 
+def _dcp_kvgather_rows(md: ROCMAiterMLASparseMetadata, world: int) -> list[int]:
+    """KV rows that every rank sends for each prefill request."""
+    il = md.cp_kv_cache_interleave_size
+    return [cdiv(n, il * world) * il for n in md.prefill_seq_lens]
+
+
 def _dcp_prefill_kvgather_groups(
     md: ROCMAiterMLASparseMetadata, world: int, row_bytes: int, budget: int
-) -> list[tuple[int, int, int, int, int]]:
-    """Share the actual request grouping between route selection and execution.
+) -> list[tuple[int, int, int, int]]:
+    """Requests [a, b) gathered together, with their query rows.
 
-    Metadata is per step. Cache the host lengths and grouping across its MLA
-    layers, as the execution path did before the selector used this plan.
+    Route selection and execution share it. Metadata is per step, so all MLA
+    layers use the cached result.
     """
     groups = getattr(md, "_dcp_kvgather_groups", None)
     if groups is None:
         n_req, d0 = md.num_prefills, md.num_decodes
-        il = md.cp_kv_cache_interleave_size
-        seq_cpu = cast(torch.Tensor, md.seq_lens)[d0 : d0 + n_req].tolist()
-        qsl_cpu = md.query_start_loc[d0 : d0 + n_req + 1].tolist()
-        groups, a, mx = [], 0, 0
-        for r in range(n_req):
-            m2 = max(mx, cdiv(seq_cpu[r], il * world) * il)
-            if r > a and world * (r + 1 - a) * m2 * row_bytes > budget:
-                groups.append((a, r, mx))
-                a, m2 = r, cdiv(seq_cpu[r], il * world) * il
-            mx = m2
-        groups.append((a, n_req, mx))
-        q0 = qsl_cpu[0]
-        groups = [(a, b, gl, qsl_cpu[a] - q0, qsl_cpu[b] - q0) for a, b, gl in groups]
+        qsl = md.query_start_loc[d0 : d0 + n_req + 1].tolist()
+        bounds, total = [0], 0
+        for r, rows in enumerate(_dcp_kvgather_rows(md, world)):
+            if r > bounds[-1] and world * (total + rows) * row_bytes > budget:
+                bounds.append(r)
+                total = 0
+            total += rows
+        bounds.append(n_req)
+        groups = [
+            (a, b, qsl[a] - qsl[0], qsl[b] - qsl[0]) for a, b in zip(bounds, bounds[1:])
+        ]
         md._dcp_kvgather_groups = groups  # type: ignore[attr-defined]
     return groups
 
@@ -905,6 +915,12 @@ class ROCMAiterMLASparseMetadataBuilder(
         num_decodes = metadata.num_decodes
         num_prefills = metadata.num_prefills
         num_decode_tokens = metadata.num_decode_tokens
+        if num_prefills:
+            seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+            assert seq_lens_cpu is not None
+            metadata.prefill_seq_lens = tuple(
+                seq_lens_cpu[num_decodes : num_decodes + num_prefills].tolist()
+            )
         starts = np.asarray(common_attn_metadata.query_start_loc_cpu, dtype=np.int32)
         seg_lengths = np.diff(starts[: num_reqs + 1])
         req_id_per_token = np.repeat(
@@ -1598,14 +1614,14 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         rows = num_tokens - md.num_decode_tokens
         if rows <= 0:
             return False
-        w, il = self.dcp_world_size, md.cp_kv_cache_interleave_size
-        lloc = cdiv(md.prefill_max_seq_len, il * w) * il
+        w = self.dcp_world_size
+        rows_per_req = _dcp_kvgather_rows(md, w)
         record_bytes = (
             self.kv_lora_rank + self.qk_rope_head_dim
             if per_tensor
             else DS_MLA_STATE_CONTENT_BYTES["fp8_ds_mla"]
         )
-        kv_bytes = w * md.num_prefills * lloc * record_bytes
+        kv_bytes = w * sum(rows_per_req) * record_bytes
         # Query all-gather in (FP8 or BF16) + BF16 output all-to-all out.
         query_element_bytes = 1 if per_tensor else 2
         q_bytes = (
@@ -1621,13 +1637,10 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         max_group_bytes = kv_bytes
         if chunk_budget > 0 and md.num_prefills > 1 and kv_bytes > chunk_budget:
             groups = _dcp_prefill_kvgather_groups(md, w, record_bytes, chunk_budget)
-            group_bytes = [w * (b - a) * gl * record_bytes for a, b, gl, _, _ in groups]
-            kv_bytes = sum(group_bytes)
-            max_group_bytes = max(group_bytes)
-        # Compare the traffic the implementation will actually move, and bound
-        # each allocation rather than the padded whole-batch estimate. Otherwise
-        # ragged contexts can select the much larger all-head Q/output fallback
-        # even when grouped KV gather moves fewer bytes and uses smaller buffers.
+            max_group_bytes = max(
+                w * sum(rows_per_req[a:b]) * record_bytes for a, b, _, _ in groups
+            )
+        # Bound each allocation, not the whole step.
         safe = max_group_bytes <= _DCP_PREFILL_KV_GATHER_MAX_BYTES
         if envs.VLLM_ROCM_DCP_FORCE_KVGATHER:
             logger.info_once(
@@ -1653,23 +1666,16 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         """Sparse MLA for prefill rows under DCP without query gather or
         output all-to-all: all-gather the prefill requests' packed KV rows
         (one collective), then attend with this rank's heads only."""
-        from vllm.distributed import get_dcp_group
-
         md = attn_metadata
-        assert self.topk_indices_buffer is not None
-        w, me = self.dcp_world_size, self.dcp_rank
-        il, bs = md.cp_kv_cache_interleave_size, md.block_size
-        n_req, d0 = md.num_prefills, md.num_decodes
+        w = self.dcp_world_size
+        n_req = md.num_prefills
         t = sp_shardq.prefill_rows(q.shape[0])
-        dev = q.device
-        rows_u8, stride_rows = flat_kv_row_view(kv_c_and_k_pe_cache, bs)
+        rows_u8, stride_rows = flat_kv_row_view(kv_c_and_k_pe_cache, md.block_size)
         rows_u8 = rows_u8.view(torch.uint8)
-        lloc = cdiv(md.prefill_max_seq_len, il * w) * il
 
         # VLLM_ROCM_DCP_KVGATHER_CHUNK_BYTES=X: gather the KV of a few requests
-        # at a time, so the gathered buffer stays near X instead of
-        # w * n_req * (longest request) bytes (every request is padded to the
-        # longest). Requests are grouped the same way on every rank.
+        # at a time, so the gathered buffer stays near X. Requests are grouped
+        # the same way on every rank.
         budget = envs.VLLM_ROCM_DCP_KVGATHER_CHUNK_BYTES
         row_bytes = rows_u8.shape[1]
         # SP ShardQ attends all of its rows from one gathered buffer.
@@ -1677,131 +1683,94 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             budget > 0
             and n_req > 1
             and not sp_shardq.taking()
-            and w * n_req * lloc * row_bytes > budget
+            and w * sum(_dcp_kvgather_rows(md, w)) * row_bytes > budget
         ):
-            groups = _dcp_prefill_kvgather_groups(md, w, row_bytes, budget)
             out = torch.empty(
                 (t, q.shape[1], self.kv_lora_rank),
                 dtype=md.attn_out_dtype,
-                device=dev,
+                device=q.device,
             )
-            for a, b, gl, ra, rb in groups:
-                self._kvgather_attend(
-                    q[ra:rb],
-                    out[ra:rb],
-                    rows_u8,
-                    stride_rows,
-                    md,
-                    row0 + ra,
-                    d0 + a,
-                    b - a,
-                    gl,
-                    layer,
+            for a, b, ra, rb in _dcp_prefill_kvgather_groups(md, w, row_bytes, budget):
+                gathered, idx = self._kvgather(
+                    rows_u8, stride_rows, md, a, b, row0 + ra, rb - ra
                 )
+                if rb > ra:
+                    self._kvgather_consume(q[ra:rb], gathered, idx, out[ra:rb], layer)
             return out
 
-        # This rank's local rows of each prefill request at a fixed stride lloc.
-        # They depend only on the step's metadata, which every sparse MLA
-        # layer of the group shares: build them once per metadata object.
-        slots = getattr(md, "_dcp_kvgather_slots", None)
-        if slots is None:
-            seq = cast(torch.Tensor, md.seq_lens)[d0 : d0 + n_req]
-            local_len = get_dcp_local_seq_lens(seq, w, me, il)
-            lp = torch.arange(lloc, device=dev, dtype=torch.int64)
-            bt = md.block_table[d0 : d0 + n_req]
-            blk = torch.gather(
-                bt, 1, (lp // bs).clamp(max=bt.shape[1] - 1).expand(n_req, -1)
-            ).to(torch.int64)
-            slots = blk * stride_rows + lp % bs
-            slots = torch.where(lp[None, :] < local_len[:, None], slots, 0).flatten()
-            md._dcp_kvgather_slots = slots  # type: ignore[attr-defined]
-        local = rows_u8.index_select(0, slots)
-        gathered = get_dcp_group().all_gather(local, dim=0)  # [w*n_req*lloc, B]
+        gathered, idx = self._kvgather(rows_u8, stride_rows, md, 0, n_req, row0, t)
+        if sp_shardq.attend(self, gathered, idx, md, layer):
+            # SP ShardQ attended its own rows and wrote their o_proj output.
+            return q.new_empty((0, q.shape[1], self.kv_lora_rank))
+        out = torch.empty(
+            (t, q.shape[1], self.kv_lora_rank),
+            dtype=md.attn_out_dtype,
+            device=q.device,
+        )
+        self._kvgather_consume(q, gathered, idx, out, layer)
+        return out
+
+    def _kvgather(
+        self,
+        rows_u8: torch.Tensor,
+        stride_rows: int,
+        md: ROCMAiterMLASparseMetadata,
+        a: int,
+        b: int,
+        row0: int,
+        t: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """All-gather the KV rows of prefill requests [a, b).
+
+        Returns them and, for the t query rows from row0 on, the top-k as rows of
+        that buffer. Every request takes its own length, not the longest one.
+        """
+        from vllm.distributed import get_dcp_group
+
+        assert self.topk_indices_buffer is not None
+        w, dev = self.dcp_world_size, rows_u8.device
+        il, bs, d0 = md.cp_kv_cache_interleave_size, md.block_size, md.num_decodes
+        # The layout depends only on the step, so its MLA layers share it.
+        cache = md.__dict__.setdefault("_dcp_kvgather_layout", {})
+        if a not in cache:
+            rows = np.asarray(_dcp_kvgather_rows(md, w)[a:b], dtype=np.int64)
+            ends = np.cumsum(rows)
+            total = int(ends[-1])
+            start = np_to_pinned_tensor(ends - rows).to(dev, non_blocking=True)
+            req = torch.repeat_interleave(
+                torch.arange(b - a, device=dev),
+                np_to_pinned_tensor(rows).to(dev, non_blocking=True),
+                output_size=total,
+            )
+            lp = torch.arange(total, device=dev) - start[req]
+            seq = cast(torch.Tensor, md.seq_lens)[d0 + a : d0 + b]
+            local_len = get_dcp_local_seq_lens(seq, w, self.dcp_rank, il)
+            bt = md.block_table[d0 + a : d0 + b]
+            blk = bt[req, (lp // bs).clamp(max=bt.shape[1] - 1)].to(torch.int64)
+            slots = torch.where(lp < local_len[req], blk * stride_rows + lp % bs, 0)
+            cache[a] = start, total, slots
+        start, total, slots = cache[a]
+        # [w * total, B]
+        gathered = get_dcp_group().all_gather(rows_u8.index_select(0, slots), dim=0)
 
         # Global top-k positions -> rows of the gathered buffer.
-        pos = self.topk_indices_buffer[row0 : row0 + t, : md.topk_tokens]
         idx = torch.empty((t, md.topk_tokens), dtype=torch.int32, device=dev)
         if t:
+            pos = self.topk_indices_buffer[row0 : row0 + t, : md.topk_tokens]
             _kvgather_rows_kernel[(t, triton.cdiv(md.topk_tokens, 512))](
                 pos,
                 pos.stride(0),
                 md.req_id_per_token[row0:],
                 idx,
-                d0,
-                n_req * lloc,
-                lloc,
+                d0 + a,
+                total,
+                start,
                 il,
                 w,
                 md.topk_tokens,
                 512,
             )
-        if sp_shardq.attend(self, gathered, idx, md, layer):
-            # SP ShardQ attended its own rows and wrote their o_proj output.
-            return q.new_empty((0, q.shape[1], self.kv_lora_rank))
-        out = torch.empty(
-            (t, q.shape[1], self.kv_lora_rank), dtype=md.attn_out_dtype, device=dev
-        )
-        self._kvgather_consume(q, gathered, idx, out, layer)
-        return out
-
-    def _kvgather_attend(
-        self,
-        q: torch.Tensor,
-        out: torch.Tensor,
-        rows_u8: torch.Tensor,
-        stride_rows: int,
-        md: ROCMAiterMLASparseMetadata,
-        row0: int,
-        req0: int,
-        n_req: int,
-        lloc: int,
-        layer: AttentionLayer | None = None,
-    ) -> None:
-        """sparse_dcp_prefill_kvgather for requests [req0, req0 + n_req) only,
-        whose query rows are q (batch rows row0...), padded to lloc."""
-        from vllm.distributed import get_dcp_group
-
-        assert self.topk_indices_buffer is not None
-        w, me = self.dcp_world_size, self.dcp_rank
-        il, bs = md.cp_kv_cache_interleave_size, md.block_size
-        t, dev = q.shape[0], q.device
-        cache = getattr(md, "_dcp_kvgather_gslots", None)
-        if cache is None:
-            cache = {}
-            md._dcp_kvgather_gslots = cache  # type: ignore[attr-defined]
-        slots = cache.get(req0)
-        if slots is None:
-            seq = cast(torch.Tensor, md.seq_lens)[req0 : req0 + n_req]
-            local_len = get_dcp_local_seq_lens(seq, w, me, il)
-            lp = torch.arange(lloc, device=dev, dtype=torch.int64)
-            bt = md.block_table[req0 : req0 + n_req]
-            blk = torch.gather(
-                bt, 1, (lp // bs).clamp(max=bt.shape[1] - 1).expand(n_req, -1)
-            ).to(torch.int64)
-            slots = blk * stride_rows + lp % bs
-            slots = torch.where(lp[None, :] < local_len[:, None], slots, 0).flatten()
-            cache[req0] = slots
-        local = rows_u8.index_select(0, slots)
-        gathered = get_dcp_group().all_gather(local, dim=0)  # [w*n_req*lloc, B]
-        del local
-        if not t:
-            return
-        pos = self.topk_indices_buffer[row0 : row0 + t, : md.topk_tokens]
-        idx = torch.empty((t, md.topk_tokens), dtype=torch.int32, device=dev)
-        _kvgather_rows_kernel[(t, triton.cdiv(md.topk_tokens, 512))](
-            pos,
-            pos.stride(0),
-            md.req_id_per_token[row0:],
-            idx,
-            req0,
-            n_req * lloc,
-            lloc,
-            il,
-            w,
-            md.topk_tokens,
-            512,
-        )
-        self._kvgather_consume(q, gathered, idx, out, layer)
+        return gathered, idx
 
     def _kvgather_consume(
         self,
