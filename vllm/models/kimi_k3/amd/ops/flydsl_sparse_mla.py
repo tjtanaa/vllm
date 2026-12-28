@@ -108,6 +108,9 @@ def _mh_config(num_tokens, num_heads):
         return _MH_ROW_WG
     if num_heads == 96 and 86 <= num_tokens <= 128:
         return _MH_SPLIT3_WG
+    if num_heads == 96 and num_tokens >= 512:
+        # Prefill rows (ShardQ): one workgroup per row is 7-17% faster than two.
+        return _MH_ROW_WG
     return _MH_SPLIT_WG
 
 

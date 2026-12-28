@@ -251,6 +251,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_K31_LATENT_UP_PROJ_DP: bool = False
     VLLM_ROCM_K31_SHARED_EXPERT_DP: bool = False
     VLLM_ROCM_K31_SHARED_EXPERT_MXFP4: bool = False
+    VLLM_K3_SP_SHARDQ: bool = False
     VLLM_K3_FUSED_INDEXER_PREP: bool = True
     VLLM_K3_INDEXER_SAMPLED_TOPK: bool = True
     VLLM_K3_INDEXER_LOGITS: bool = True
@@ -1966,6 +1967,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_K31_SHARED_EXPERT_MXFP4": lambda: bool(
         int(os.getenv("VLLM_ROCM_K31_SHARED_EXPERT_MXFP4", "0"))
     ),
+    # With VLLM_K3_SP_PREFILL: each rank attends only its own prefill rows of a
+    # sparse MLA layer, with all heads (vllm/v1/attention/ops/rocm_sp_shardq.py).
+    # Off by default: every rank then keeps a full copy of the attention
+    # projection weights (about 10 GiB per GPU on Kimi-K3.1).
+    "VLLM_K3_SP_SHARDQ": lambda: bool(int(os.getenv("VLLM_K3_SP_SHARDQ", "0"))),
     # Kimi-K3.1 MXFP4 indexer on ROCm: fold the key LayerNorm and the top-k
     # -1 fill into the key quantize/store launch, and the FP32 head weight
     # scaling and tile start clamp into the query quantize launch.
@@ -2151,9 +2157,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KIMI_SD_K1_AR": lambda: bool(int(os.getenv("VLLM_KIMI_SD_K1_AR", "0"))),
     # K1's XRDY flags a 64 B line each (runtime.layers.k1_xpad, bit-exact).
     # 0: 8 B slots (8 CTAs' flags a line).
-    "VLLM_KIMI_SD_K1_XPAD": lambda: bool(
-        int(os.getenv("VLLM_KIMI_SD_K1_XPAD", "0"))
-    ),
+    "VLLM_KIMI_SD_K1_XPAD": lambda: bool(int(os.getenv("VLLM_KIMI_SD_K1_XPAD", "0"))),
     # The K2 DSA stage's index loads (DsaAttnBuild.ibatch, bit-exact): 1 a
     # group's top-k entries before its block-table entries, 2 no look-ahead
     # loads when a slice is one tile; 3 both. 0: the served order. Unset: 3
@@ -2177,9 +2181,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KIMI_SD_RUN_BUILD": lambda: os.getenv("VLLM_KIMI_SD_RUN_BUILD", ""),
     # Debugging: a run's layers as the separate K1 / K2 launches issued from
     # the run's descriptor rows (no run kernel).
-    "VLLM_KIMI_SD_RUN_STUB": lambda: bool(
-        int(os.getenv("VLLM_KIMI_SD_RUN_STUB", "0"))
-    ),
+    "VLLM_KIMI_SD_RUN_STUB": lambda: bool(int(os.getenv("VLLM_KIMI_SD_RUN_STUB", "0"))),
     # The DSA layers' prologue, MXFP4 indexer scoring and exact top-k as one
     # launch (dsa_front), where it serves the layer and the step; elsewhere
     # D1a (VLLM_KIMI_SD_DSA_PROLOGUE) or vLLM's ops.
