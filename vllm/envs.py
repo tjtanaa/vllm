@@ -151,6 +151,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_DCP_VUP_RS: bool = False
     VLLM_ROCM_DSA_MULTISTREAM: bool = False
     VLLM_ROCM_MEM_HEADROOM_GIB: float = 0.0
+    VLLM_ROCM_MIN_FREE_GIB: float = 0.0
     VLLM_SWA_FINE_GRAINED_PREFIX_HITS: bool = True
     VLLM_SWA_FINE_GRAINED_PREFIX_HITS_LOG: bool = False
     VLLM_PREFILL_CADENCE_NO_ESCAPE: bool = False
@@ -1461,6 +1462,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_MEM_HEADROOM_GIB": lambda: float(
         os.getenv("VLLM_ROCM_MEM_HEADROOM_GIB", "0")
     ),
+    # Stop the start if, after warm-up, a GPU has less than this many GiB left for
+    # non-torch memory (scratch, RCCL, HIP graphs) once torch has grown to its cap.
+    # 0: no check.
+    "VLLM_ROCM_MIN_FREE_GIB": lambda: float(os.getenv("VLLM_ROCM_MIN_FREE_GIB", "0")),
     # Local prefill cadence (--prefill-schedule-interval): keep holding prefill
     # when a release step leaves requests waiting, instead of turning the hold
     # off (capacity escape). With max-num-seqs below the client count the queue
