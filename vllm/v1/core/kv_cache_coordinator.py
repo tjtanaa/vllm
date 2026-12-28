@@ -399,7 +399,16 @@ class KVCacheCoordinator(ABC):
         pools = dict.fromkeys(
             manager.block_pool for manager in self.single_type_managers
         )
-        return all([pool.reset_prefix_cache() for pool in pools])
+        if not all([pool.reset_prefix_cache() for pool in pools]):
+            return False
+        for manager in self.single_type_managers:
+            manager.reset_prefix_cache()
+        return True
+
+    def on_request_free(self, request: Request) -> None:
+        """Let the managers update prefix-cache metadata before a free."""
+        for manager in self.single_type_managers:
+            manager.on_request_free(request)
 
     def free(self, request_id: str) -> None:
         """Free the blocks for the request.
