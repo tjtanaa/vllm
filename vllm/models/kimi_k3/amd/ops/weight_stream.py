@@ -226,10 +226,11 @@ class _Watchdog(threading.Thread):
         seconds: float = STALL_SECONDS,
         end: Callable[[int], None] = os._exit,
         poll: float = 1.0,
+        busy: Callable[[], bool] = lambda: True,
     ):
         super().__init__(name="k3-weight-stream-watchdog", daemon=True)
         self.words, self.rank, self.seconds = words, rank, seconds
-        self.end, self.poll = end, poll
+        self.end, self.poll, self.busy = end, poll, busy
 
     def message(self, w: list[int]) -> str:
         head = f"Kimi-K3 weight stream, rank {self.rank}: "
@@ -245,16 +246,42 @@ class _Watchdog(threading.Thread):
             "collective or kernel, or on another rank."
         )
 
+    def _idle(self) -> bool:
+        """Whether the GPU has no open work. ROCm answers "busy" to the first
+        queries of a stream that is idle, so one answer does not count."""
+        for _ in range(10):
+            if not self.busy():
+                return True
+            time.sleep(self.poll)
+        return False
+
     def run(self) -> None:
         last, since = None, time.monotonic()
+        given_up = 0  # steps that never end
         while True:
             time.sleep(self.poll)
             w = self.words.tolist()
-            if w != last or w[self.BEGUN] == w[self.ENDED]:
+            unfinished = w[self.BEGUN] - w[self.ENDED]
+            given_up = min(given_up, unfinished)  # one was only slow, and ended
+            if w != last or unfinished == given_up:
                 last, since = w, time.monotonic()
             elif time.monotonic() - since > self.seconds + (
                 _BYSTANDER_SECONDS if w[self.STARTED] == w[self.DONE] else 0.0
             ):
+                if self._idle():
+                    # The step was given up: an error between its first and last
+                    # graph segment (say, in the check of a hot swap) leaves it
+                    # begun for ever. Nothing runs, so nothing hangs.
+                    logger.warning(
+                        "Kimi-K3 weight stream, rank %d: a sequence-parallel "
+                        "prefill step was not finished, but the GPU is idle. "
+                        "Not a stall.",
+                        self.rank,
+                    )
+                    given_up = unfinished
+                    continue
+                if self.words.tolist() != w:
+                    continue
                 logger.error(
                     "%s Ending this worker. VLLM_K3_SP_WEIGHT_STREAM=0 keeps the "
                     "whole weights on every GPU instead.",
@@ -383,7 +410,10 @@ class WeightStream:
         self.on = False
         self._ev: dict[int, tuple] = {}
         self.words = torch.zeros(4, dtype=torch.int32).pin_memory()
-        self.watchdog = _Watchdog(self.words, rank)
+        main = torch.cuda.current_stream()
+        self.watchdog = _Watchdog(
+            self.words, rank, busy=lambda: not (main.query() and side.query())
+        )
         self.watchdog.start()
         logger.info(
             "Kimi-K3 weight stream: %d weights, buffers %.2f GB instead of %.2f GB "

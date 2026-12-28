@@ -4,6 +4,7 @@
 kernel runs in Triton's interpreter."""
 
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -149,6 +150,53 @@ def test_watchdog_is_quiet_between_steps_and_while_moving():
     for i in range(8):
         words[2] = words[3] = i
         assert not ended.wait(0.1)  # slow, but moving
+
+
+def test_watchdog_forgives_a_step_that_was_given_up():
+    ended = threading.Event()
+    with torch.inference_mode():  # as in the worker: the thread must not write
+        words = torch.tensor([5, 4, 9, 9], dtype=torch.int32)
+    asked, busy = threading.Event(), [False]
+    late = [True] * 3  # ROCm: an idle stream first says busy
+
+    def is_busy():
+        if late:
+            return late.pop()
+        asked.set()
+        return busy[0]
+
+    dog = ws._Watchdog(words, 0, 0.05, lambda c: ended.set(), 0.01, is_busy)
+    dog.start()
+    assert asked.wait(15) and not ended.wait(0.3) and dog.is_alive()
+    with torch.inference_mode():
+        words[0], words[1] = 6, 5  # a later step that ends
+    assert not ended.wait(0.3)
+    busy[0] = True
+    with torch.inference_mode():
+        words[0] = 7  # and one that hangs
+    assert ended.wait(15)
+
+
+def test_watchdog_sees_a_stall_after_a_slow_step_that_ended():
+    ended, asked, busy = threading.Event(), threading.Event(), [False]
+    with torch.inference_mode():
+        words = torch.tensor([1, 0, 0, 0], dtype=torch.int32)
+
+    def is_busy():
+        asked.set()
+        return busy[0]
+
+    dog = ws._Watchdog(words, 0, 0.05, lambda c: ended.set(), 0.01, is_busy)
+    dog.start()
+    assert asked.wait(15)
+    time.sleep(0.2)
+    with torch.inference_mode():
+        words[1] = 1  # it was only slow: a kernel was compiled in between
+    time.sleep(0.2)
+    busy[0] = True
+    with torch.inference_mode():
+        words[0] = 2
+    assert ended.wait(15)
 
 
 class _Event:
