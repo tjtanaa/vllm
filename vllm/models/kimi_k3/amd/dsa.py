@@ -427,7 +427,7 @@ def _fp4_indexer(
         out[: q.shape[0]].fill_(-1)
     if m.num_prefills:
         assert m.prefill is not None
-        mla_metadata = metadata.get(shardq_layer_name)
+        mla_metadata: Any = metadata.get(shardq_layer_name)
         shardq = getattr(mla_metadata, "shardq", None)
         if shardq is not None and shardq.gathered_context is not None:
             assert m.num_decode_tokens == shardq.num_decode_tokens
@@ -447,6 +447,9 @@ def _fp4_indexer(
                 interleave,
                 weight_scale,
                 shared_workspace=shared_prefill_workspace,
+                own_rows=None
+                if shared_prefill_workspace
+                else sp_shardq.own_topk_rows(prefix, q.shape[0], metadata),
             )
     if m.num_decodes:
         decode = m.decode
@@ -1779,7 +1782,7 @@ class KimiK3DSAAttention(nn.Module):
             max_rows = scheduler.max_num_batched_tokens
             rank_rows = max_rank_tokens(max_rows, scheduler.max_num_seqs, world)
             self.dsa_indexer.shardq_q_dtype = (
-                torch.float8_e4m3fn if mla_layer.impl.shardq_fp8_q else torch.bfloat16
+                torch.float8_e4m3fn if mla_layer.impl.shardq_fp8_q else torch.bfloat16  # type: ignore[attr-defined]
             )
             # FP8 Q uses one byte, BF16 output two. Include mixed-step decode
             # rows in output capacity, as unshard_out reserves their prefix.
@@ -1788,7 +1791,7 @@ class KimiK3DSAAttention(nn.Module):
                 * world
                 * self.num_local_heads
                 * (self.kv_lora_rank + self.qk_rope_head_dim)
-                * (1 if mla_layer.impl.shardq_fp8_q else 2),
+                * (1 if mla_layer.impl.shardq_fp8_q else 2),  # type: ignore[attr-defined]
                 max_rows * self.num_local_heads * self.kv_lora_rank * 2,
             )
             mla_layer.use_shardq = True

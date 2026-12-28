@@ -48,6 +48,7 @@ class _SP:
 def step(monkeypatch):
     linear = lambda o, i: SimpleNamespace(weight=torch.ones(o, i))  # noqa: E731
     layer = SimpleNamespace(
+        indexer=SimpleNamespace(k_cache=SimpleNamespace(prefix="index")),
         q_b_proj=linear(HEADS * DIM, HIDDEN),
         g_proj=linear(HIDDEN, HIDDEN),
         o_proj=linear(HIDDEN, HIDDEN),
@@ -62,6 +63,7 @@ def step(monkeypatch):
         w=dict(uk=torch.ones(HEADS, 2, 2), q_t=torch.ones(HIDDEN, HEADS * DIM),
                g_t=torch.ones(HIDDEN, HIDDEN)),
         sp=_SP(),
+        T=T,
         rows=T,
         cr=2,
         sl=[(0, 2), (4, 6)],
@@ -70,8 +72,9 @@ def step(monkeypatch):
     monkeypatch.setattr(sq, "_rt", None)
     monkeypatch.setattr(sq, "_gate", lambda layer, a, x: a)
 
-    def enter(groups, num_prefills=2):
+    def attention(groups, num_prefills=2):
         ml = SimpleNamespace(
+            layer_name="mla",
             impl=_Impl(groups),
             use_shardq=False,
             use_pcp=False,
@@ -83,9 +86,14 @@ def step(monkeypatch):
         md = SimpleNamespace(
             num_actual_tokens=T, num_decode_tokens=0, num_prefills=num_prefills
         )
+        layer.mla_attn = ml
+        return ml, md
+
+    def enter(groups, num_prefills=2):
+        ml, md = attention(groups, num_prefills)
         return ml, sq.enter(ml, q, md, None, None)
 
-    return SimpleNamespace(enter=enter, state=state)
+    return SimpleNamespace(attention=attention, enter=enter, state=state)
 
 
 def test_grouped_gather_takes_normal_path(step):
@@ -101,3 +109,13 @@ def test_normal_path_keeps_entry_barrier(step):
     sq.leave(ml, torch.ones(T, HIDDEN))
     assert step.state["sp"].skipped is False
     assert torch.equal(step.state["out"], torch.full((T // 2, HIDDEN), HIDDEN * 1.0))
+
+
+def test_top_k_of_own_rows_needs_the_kv_gather(step):
+    """The normal path reads every row's top-k; so may another step or layer."""
+    _, md = step.attention(None)
+    assert sq.own_topk_rows("index", T, {"mla": md}) == step.state["sl"]
+    assert sq.own_topk_rows("index", T + 1, {"mla": md}) is None
+    assert sq.own_topk_rows("other", T, {"mla": md}) is None
+    _, md = step.attention([(0, 1, 4, 0, 4), (1, 2, 4, 4, 8)])
+    assert sq.own_topk_rows("index", T, {"mla": md}) is None

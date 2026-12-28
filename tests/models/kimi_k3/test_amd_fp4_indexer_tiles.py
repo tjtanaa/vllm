@@ -41,3 +41,23 @@ def test_tiles_select_the_same_keys(monkeypatch):
     assert (selected[0] >= 0).all()
     for other in selected[1:]:
         torch.testing.assert_close(other, selected[0], rtol=0, atol=0)
+
+
+def test_own_rows_select_the_same_keys(monkeypatch):
+    """With SP ShardQ a rank selects only its own rows, with the same result."""
+    from vllm.v1.attention.ops import rocm_sp_shardq
+
+    batch = _Batch([(40000, 3001), (30000, 500)], 0)
+    rows = int(batch.qsl[-1])
+    chunk_specs = [(slice(0, 1), slice(0, 3001)), (slice(1, 2), slice(0, 500))]
+    want = _run(batch, 1, 0, 1, chunk_specs)[0]
+
+    # The last range reaches past the first request and into the second one.
+    own = [(128, 256), (2900, 3100)]
+    monkeypatch.setattr(rocm_sp_shardq, "own_topk_rows", lambda *args: own)
+    got = _run(batch, 1, 0, 1, chunk_specs)[0]
+    mine = torch.zeros(rows, dtype=torch.bool)
+    for a, b in own:
+        torch.testing.assert_close(got[a:b], want[a:b], rtol=0, atol=0)
+        mine[a:b] = True
+    assert (got[~mine] == -1).all()
