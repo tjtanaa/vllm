@@ -36,4 +36,9 @@ def add_gemm_rows() -> None:
         for m in (*range(129, 145), *range(161, 177), *range(193, 256)):
             tile = next(t for last, t in _SMALL_TILES if m <= last)
             table.setdefault(key(m, n, k), _row("flydsl", _TILE % tile))
+    # Routed experts' input projection: its 51 MB weight is never cached, and
+    # the table's kernels, tuned on a cached one, read it slower than hipBLASLt.
+    # Sequence-parallel prefill has multiples of 16 own rows.
+    for m in range(128, 1281, 16):
+        table[key(m, 3584, 7168)] = _row("torch", "native")
     tuned_gemm.get_GEMM_A16W16_config.cache_clear()

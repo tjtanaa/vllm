@@ -30,6 +30,7 @@ def _error(y: torch.Tensor, x: torch.Tensor, w: torch.Tensor) -> float:
         (129, 7168, 1536, "flydsl"),
         (161, 7168, 768, "flydsl"),
         (255, 7168, 1536, "flydsl"),
+        (1280, 3584, 7168, "torch"),
     ],
 )
 def test_added_row_serves_shape(monkeypatch, rows, n, k, libtype):
