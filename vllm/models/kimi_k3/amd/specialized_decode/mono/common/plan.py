@@ -28,6 +28,7 @@ import enum
 import functools
 import hashlib
 import inspect
+import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 from enum import Enum
@@ -81,7 +82,16 @@ def key_tuple(key, sources: str) -> tuple:
     if k2sync():
         # only when on: the default builds keep their keys
         out.append(("k2sync", True))
+    if light_latent():
+        out.append(("light_latent", True))
     return tuple(out)
+
+
+def light_latent() -> bool:
+    """``k2sync`` and not ``VLLM_KIMI_SD_LIGHT_LATENT=0``: two waves of a CTA wait
+    for the latent's last token before every CTA reads all of it
+    (``moe.load_latq4``). Read at trace time; in every build's key when on."""
+    return k2sync() and os.environ.get("VLLM_KIMI_SD_LIGHT_LATENT", "1") != "0"
 
 
 def k2sync() -> bool:
