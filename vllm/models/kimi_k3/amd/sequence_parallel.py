@@ -113,6 +113,8 @@ class _SPState:
         # Whole weights read from the peers (_weight_stream); None: kept on the GPU.
         self.stream: WeightStream | None = None
         self.layer = 0  # index of the running layer
+        # Set by _layer for its MoE tail, which fills it for the next layer.
+        self.early: _EarlyInput | None = None
         # rs_pipelined: 0 sums chunk j-1 right after its push, beside chunk j's
         # GEMM, instead of inside chunk j's push (after that GEMM).
         self.rs_pipelined_defer = (
@@ -184,11 +186,13 @@ class _SPState:
         rows: int,
         w: torch.Tensor,
         one_piece: bool = False,
+        finish=None,
     ) -> torch.Tensor:
         """Own rows of X @ w.T with the whole weight w [N, world * K], where x
         [<= rows, K] is this rank's column block of X. The columns of chunk j
         are exchanged beside the GEMM of chunk j-1; with one_piece all columns
-        come first and one GEMM follows."""
+        come first and one GEMM follows. finish(j, r, out[r]) runs behind the GEMM
+        of chunk j, before the GEMM of the next one."""
         R = rows // self.world
         Cr = R // _CHUNKS
         main = torch.cuda.current_stream()
@@ -209,6 +213,8 @@ class _SPState:
             main.wait_event(ev)
             r = slice(j * Cr, (j + 1) * Cr)
             torch.mm(own[r], w.t(), out=out[r])
+            if finish is not None:
+                finish(j, r, out[r])
         return out
 
     def ag_async(self, x_own: torch.Tensor, name: str):
@@ -847,6 +853,58 @@ def _moe_tail(sp: _SPState, moe, runner, lat, x, ev_x, keep, rows, H, T, main):
     return out
 
 
+class _EarlyInput:
+    """The next KDA layer's input, computed and gathered half by half from inside
+    this layer's MoE tail: half 0 crosses the links beside the products of half 1,
+    where _layer would start both after the whole tail."""
+
+    def __init__(self, sp: _SPState, lin, layer, prefix_sum, residual, rows: int):
+        self.sp, self.lin, self.layer, self.rows = sp, lin, layer, rows
+        self.prefix_sum, self.residual = prefix_sum, residual
+        self.x_all = torch.empty(
+            rows, prefix_sum.shape[1], dtype=torch.bfloat16, device=sp.dev
+        )
+        self.evs: list[torch.cuda.Event] = []
+        self._staged: list[torch.Tensor] = []
+
+    @staticmethod
+    def make(sp: _SPState, lin, layer, prefix_sum, residual, rows: int):
+        """None unless `layer`, the next one, takes its input in halves."""
+        if (
+            not envs.VLLM_K3_SP_EARLY_INPUT
+            or not envs.VLLM_K3_SP_ROW_PROJ & 1
+            or not isinstance(layer.self_attn, lin.KimiK3DeltaAttention)
+            or _input_proj(layer.self_attn) is None
+            or layer.self_attn.get_input_quant_key() is not None
+        ):
+            return None
+        return _EarlyInput(sp, lin, layer, prefix_sum, residual, rows)
+
+    def add(self, j: int, r: slice, delta: torch.Tensor) -> None:
+        """Half j is own rows r; delta is their MoE output."""
+        layer, comm, R = self.layer, self.sp.comm, self.rows // self.sp.world
+        x = self.lin._apply_attn_res(
+            self.prefix_sum[r],
+            self.residual[r],
+            layer.self_attention_res_proj,
+            layer.self_attention_res_norm,
+            layer.prev_valid_blocks,
+            delta=delta,
+            output_norm=layer.input_layernorm,
+            block_write_idx=(
+                layer.block_write_idx if layer.is_block_write_layer else -1
+            ),
+        )
+
+        def gather():
+            # The first barrier: every rank has read the last contents.
+            comm.ag_stage_half(x, "x", r.start, R, enter=j == 0)
+            comm.ag_pull("x", self.x_all, j, _CHUNKS, R)
+
+        self._staged.append(x)  # read on the side stream
+        self.evs.append(self.sp.on_side(gather))
+
+
 def _moe_tail_rows(
     sp: _SPState, moe, runner, lat, x, ev_x, keep, rows: int, down, main
 ) -> torch.Tensor:
@@ -881,9 +939,20 @@ def _moe_tail_rows(
     main.wait_event(ev_x[-1])
     mlp = moe.shared_experts
     act = mlp.act_fn(mlp.gate_up_proj(x)[0])
-    out = sp.rows_gemm(act, rows, down)
-    main.wait_event(ev_lat)
-    out.addmm_(t.norm(lat_own), up.t())
+    early = sp.early
+    if early is None:
+        out = sp.rows_gemm(act, rows, down)
+        main.wait_event(ev_lat)
+        out.addmm_(t.norm(lat_own), up.t())
+    else:
+
+        def finish(j, r, part):
+            if j == 0:
+                main.wait_event(ev_lat)
+            part.addmm_(t.norm(lat_own[r]), up.t())
+            early.add(j, r, part)
+
+        out = sp.rows_gemm(act, rows, down, finish=finish)
     # Read on the side stream; the waits above ordered those reads.
     del keep, x, lat
     return out
@@ -903,25 +972,40 @@ def _dense_mlp(sp: _SPState, mlp, y, rows: int) -> torch.Tensor:
 
 
 def _layer(
-    sp, lin, layer, positions, prefix_sum, block_residual, prefix_delta, T, rows
+    sp,
+    lin,
+    layer,
+    positions,
+    prefix_sum,
+    block_residual,
+    prefix_delta,
+    T,
+    rows,
+    next_layer=None,
 ):
-    """KimiDecoderLayer.forward_attn_residual on own rows."""
+    """KimiDecoderLayer.forward_attn_residual on own rows. next_layer: the MoE
+    tail may start that layer's input (_EarlyInput)."""
+    early, sp.early = sp.early, None
     attn_quant_key = (
         layer.self_attn.get_input_quant_key()
         if isinstance(layer.self_attn, (lin.KimiK3DeltaAttention, lin.KimiMLAAttention))
         else None
     )
-    x = lin._apply_attn_res(
-        prefix_sum,
-        block_residual,
-        layer.self_attention_res_proj,
-        layer.self_attention_res_norm,
-        layer.prev_valid_blocks,
-        delta=prefix_delta,
-        output_norm=layer.input_layernorm,
-        block_write_idx=(layer.block_write_idx if layer.is_block_write_layer else -1),
-        quant_key=attn_quant_key,
-    )
+    x = None
+    if early is None:
+        x = lin._apply_attn_res(
+            prefix_sum,
+            block_residual,
+            layer.self_attention_res_proj,
+            layer.self_attention_res_norm,
+            layer.prev_valid_blocks,
+            delta=prefix_delta,
+            output_norm=layer.input_layernorm,
+            block_write_idx=(
+                layer.block_write_idx if layer.is_block_write_layer else -1
+            ),
+            quant_key=attn_quant_key,
+        )
     if layer.is_block_write_layer:
         prefix_sum = None
     attn = layer.self_attn
@@ -929,7 +1013,9 @@ def _layer(
     shardq = None
     override_in: contextlib.AbstractContextManager
     if in_proj is not None:
-        x_all, evs = sp.ag_async(x, "x")
+        x_all, evs = (
+            sp.ag_async(x, "x") if early is None else (early.x_all, early.evs)
+        )
         override_in = _Override(in_proj, _pipelined_input_proj(in_proj, evs, rows))
     else:
         shardq = sp_shardq.begin(sp, rows, T)
@@ -955,7 +1041,7 @@ def _layer(
     finally:
         sp_shardq.end()
     (hidden,) = result
-    del x_all
+    del x_all, early
     if prefix_sum is None:
         prefix_sum, prefix_delta = hidden, None
     else:
@@ -978,7 +1064,13 @@ def _layer(
         ),
     )
     if isinstance(layer.mlp, lin.KimiMoE):
+        if next_layer is not None:
+            sp.early = _EarlyInput.make(
+                sp, lin, next_layer, prefix_sum, block_residual, rows
+            )
         out = _moe(sp, layer.mlp, y, rows, T)
+        if sp.early is not None and not sp.early.evs:
+            sp.early = None  # another tail ran
     else:
         out = _dense_mlp(sp, layer.mlp, y, rows)
     return prefix_sum, block_residual, out
@@ -1062,6 +1154,7 @@ def forward(
         _state = _SPState(cdiv(max(mnbt, rows), _ROW_ALIGN) * _ROW_ALIGN)
         _state.stream = _weight_stream(_state, model)
     sp = _state
+    sp.early = None
     sp.comm.begin_forward()
     if sp.stream is not None:
         sp.stream.begin_step(rows)
@@ -1084,8 +1177,15 @@ def forward(
         sp.layer = layer_idx - model.start_layer
         if sp.stream is not None:
             sp.stream.wait(sp.layer)
+        # An auxiliary state is read between two layers: no early input there.
+        next_layer = (
+            model.layers[layer_idx + 1]
+            if layer_idx + 1 < model.end_layer
+            and layer_idx + 1 not in model.aux_hidden_state_layers
+            else None
+        )
         h, residual, prefix_delta = _layer(
-            sp, lin, layer, positions, h, residual, prefix_delta, T, rows
+            sp, lin, layer, positions, h, residual, prefix_delta, T, rows, next_layer
         )
         if (layer_idx + 1) in model.aux_hidden_state_layers:
             aux_hidden_states.append(h, prefix_delta)

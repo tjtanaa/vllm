@@ -770,6 +770,17 @@ class SPCollectives:
         self._stage(x_own, b.t[self.rank * R * N : (self.rank + 1) * R * N].view(R, N))
         self._barrier(b)
 
+    def ag_stage_half(self, x_part, name, row0, R, enter):
+        """ag_stage for own rows [row0, row0 + len(x_part)). enter: with the barrier
+        in front, needed once per gather."""
+        n, N = x_part.shape
+        b = self._buf(name, R * self.world * N)
+        if enter:
+            self._barrier(b)
+        base = (self.rank * R + row0) * N
+        self._stage(x_part, b.t[base : base + n * N].view(n, N))
+        self._barrier(b)
+
     def ag_pull(self, name, out, j, k, R):
         """out[j C:(j+1) C] (token order) = every owner's local rows
         [j Cr, (j+1) Cr) staged by ag_stage. out starts at a 32-byte address."""
