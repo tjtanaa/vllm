@@ -781,8 +781,8 @@ class KDARecoverSSMCommitContext:
     lower_bound: float | None
     spec_query_len: int
     # The kernel folding the accepted tokens into the state (the commit plan
-    # and the conv state compaction are Triton for both).
-    backend: Literal["cute", "triton"] = "triton"
+    # and the conv state compaction are Triton for all).
+    backend: Literal["cute", "triton", "hip"] = "triton"
 
     @classmethod
     def create(
@@ -791,7 +791,7 @@ class KDARecoverSSMCommitContext:
         *,
         spec_query_len: int,
         max_num_reqs: int,
-        backend: Literal["cute", "triton"] = "triton",
+        backend: Literal["cute", "triton", "hip"] = "triton",
     ) -> "KDARecoverSSMCommitContext":
         if not layers:
             raise ValueError("KDA RecoverSSM commit requires at least one layer")
@@ -1010,6 +1010,13 @@ class KDARecoverSSMCommitContext:
                 self, state_indices, batch, align=block_table is not None
             )
             return
+        if self.backend == "hip":
+            from vllm.models.kimi_k3.amd import kda_recover
+
+            if kda_recover.commit(
+                self, state_indices, batch, block_table is not None
+            ):
+                return
         state_ref = self.checkpoints[0]
         _, num_heads, value_dim, key_dim = state_ref.shape
         block_k = triton.next_power_of_2(key_dim)

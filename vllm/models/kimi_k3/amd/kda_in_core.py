@@ -46,24 +46,29 @@ def _hipcc() -> str:
     return p
 
 
+def load(source: str) -> ctypes.CDLL:
+    """The HIP extension of a source file, built once a node."""
+    with open(source, "rb") as f:
+        tag = hashlib.sha256(f.read()).hexdigest()[:16]
+    d = os.path.join(os.path.expanduser("~"), ".cache", "vllm", "kda_in_core")
+    os.makedirs(d, exist_ok=True)
+    so = os.path.join(d, f"{tag}.so")
+    with open(os.path.join(d, "lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not os.path.exists(so):
+            cmd = [_hipcc(), "--offload-arch=gfx950", "-O3", "-fPIC", "-shared"]
+            cmd += ["-x", "hip", source, "-o", so + ".new"]
+            subprocess.run(cmd, check=True, capture_output=True, timeout=600)
+            os.replace(so + ".new", so)
+    return ctypes.CDLL(so)
+
+
 def build(source: str = SOURCE) -> bool:
     """Build or load the extension; False (once logged) when that is not possible."""
     global _lib, _failed
     if _lib is None and not _failed:
         try:
-            with open(source, "rb") as f:
-                tag = hashlib.sha256(f.read()).hexdigest()[:16]
-            d = os.path.join(os.path.expanduser("~"), ".cache", "vllm", "kda_in_core")
-            os.makedirs(d, exist_ok=True)
-            so = os.path.join(d, f"{tag}.so")
-            with open(os.path.join(d, "lock"), "w") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                if not os.path.exists(so):
-                    cmd = [_hipcc(), "--offload-arch=gfx950", "-O3", "-fPIC", "-shared"]
-                    cmd += ["-x", "hip", source, "-o", so + ".new"]
-                    subprocess.run(cmd, check=True, capture_output=True, timeout=600)
-                    os.replace(so + ".new", so)
-            _lib = ctypes.CDLL(so)
+            _lib = load(source)
         except Exception as err:
             _failed = True
             logger.warning("Kimi-K3 KDA in one launch: no build, stock path: %r", err)

@@ -35,6 +35,7 @@ def _supported(layer, m) -> bool:
         and m.num_decodes == 0
         and m.num_accepted_tokens is not None
         and not layer.use_kda_replayssm
+        and not layer.use_recoverssm  # the kernel writes the state itself
         and akr_config.on("kda")
         and prefill._env_on()
         and getattr(m, "akr_chunk_counts", None) is not None
