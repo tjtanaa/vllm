@@ -124,7 +124,7 @@ def test_kept_tail_matches_reference(monkeypatch):
         calls.append("latent")
         out[j * R // k : (j + 1) * R // k] = own_lat[j * R // k : (j + 1) * R // k]
 
-    def cols_chunk(x, name, ctas, j, k, rows):
+    def cols_chunk(x, name, ctas, j, k, rows, alone):
         calls.append("cols")
         return own_act
 

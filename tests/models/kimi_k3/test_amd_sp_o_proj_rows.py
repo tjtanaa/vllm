@@ -52,7 +52,7 @@ def test_one_product_has_the_rows_of_two():
     own = torch.randn(R, WORLD * K, device="cuda", dtype=torch.bfloat16)
     buf = torch.zeros_like(own)
 
-    def cols_chunk(x, name, ctas, j, k, rows):
+    def cols_chunk(x, name, ctas, j, k, rows, alone):
         r = slice(j * rows // k, (j + 1) * rows // k)
         buf[r] = own[r]
         return buf
