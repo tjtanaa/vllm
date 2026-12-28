@@ -11,6 +11,7 @@ indexer kernels take the native head count.
 
 import functools
 import math
+import os
 from typing import Any, cast
 
 import torch
@@ -845,13 +846,15 @@ class KimiK3DSAIndexer(nn.Module):
 #
 # Layout per DSA layer (FULL-graph / eager decode only, DCP > 1, MXFP4):
 #   main: [fork] fused_qkv_a -> q_a/kv_a norms -> [ev_q] q_b -> Q all-gather
-#         -> [wait ev_merge] sparse MLA -> LSE combine -> [wait ev_done] gate*o
+#         -> g_proj -> [wait ev_merge] sparse MLA -> LSE combine -> gate*o
 #   aux : wk+LN, wv | wait ev_q: wq -> FP4 indexer -> score AG (own comm)
-#         -> top-k merge -> [ev_merge] g_proj -> [ev_done]
+#         -> top-k merge -> [ev_merge] -> [ev_done]
 # One fork and one join per layer, on the shared vLLM aux stream.
 # ---------------------------------------------------------------------------
 
 _MS_LAYERS: dict[str, "KimiK3DSAMultiStreamMLAWrapper"] = {}
+# 0: the output gate product runs on the aux stream, after the merge.
+_GATE_ON_MAIN = os.environ.get("VLLM_KIMI_DSA_GATE_ON_MAIN", "1") != "0"
 # None: not created yet; False: unavailable; else the aux AITER comm.
 _MS_COMM: object = None
 
@@ -1266,8 +1269,13 @@ def _ms_indexer(
                 block_stride_rows,
             )
         st.ev_merge.record()
-        gate = layer.g_proj(x)[0]
+        if not _GATE_ON_MAIN:
+            gate = layer.g_proj(x)[0]
         st.ev_done.record()
+    if _GATE_ON_MAIN:
+        # Beside the top-k and the merge, which leave most compute units idle,
+        # and not beside the sparse MLA, which needs them all.
+        gate = layer.g_proj(x)[0]
     st.gate = gate
     st.pending = (packed, indptr, rows)
     st.stage = 2
