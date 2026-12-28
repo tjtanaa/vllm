@@ -56,6 +56,7 @@ def begin(sp, rows: int, T: int) -> dict | None:
             R=rows // sp.world,
             sl=[(s.start, s.stop) for s in sp.own_rows(rows)],
             st=None,
+            own=None,
         )
     return _cap
 
@@ -144,18 +145,50 @@ def _full_weights(layer, sp) -> dict | None:
     return w
 
 
+def will_capture(layer, T: int) -> bool:
+    """Whether `capture` takes the open call of `layer` with T tokens."""
+    c = _cap
+    if c is None or c["T"] != T:
+        return False
+    if torch.cuda.is_current_stream_capturing() and not _capturing():
+        return False
+    w = _full_weights(layer, c["sp"])
+    return w is not None and c["R"] <= w["out"].shape[0]
+
+
+def set_own_inputs(own):
+    """The open call computes its projections from own rows (sp_own_inputs.py)."""
+    assert _cap is not None
+    _cap["own"] = own
+    return own
+
+
+def find_own_inputs(prefix: str, index_q: torch.Tensor) -> dict | None:
+    """The registered call with own-row inputs that made this indexer query."""
+    for st in _stash.values():
+        own = st.get("own")
+        if (
+            own is not None
+            and st["T"] == index_q.shape[0]
+            and own.index_q.data_ptr() == index_q.data_ptr()
+            and st["layer"].indexer.k_cache.prefix == prefix
+        ):
+            return st
+    return None
+
+
 def capture(layer, x: torch.Tensor, q_c: torch.Tensor):
     """Register a DSA layer call; returns the query placeholder, or None."""
     from vllm.utils.torch_utils import weak_ref_tensor
 
     c = _cap
-    if c is None or x.shape[0] != c["T"]:
+    if not will_capture(layer, x.shape[0]):
+        if c is not None and c["own"] is not None:
+            raise RuntimeError("SP ShardQ: own-row inputs without ShardQ")
         return None
-    if torch.cuda.is_current_stream_capturing() and not _capturing():
-        return None
+    assert c is not None
     w = _full_weights(layer, c["sp"])
-    if w is None or c["R"] > w["out"].shape[0]:
-        return None
+    assert w is not None
     # A one-element key: the attention op finds this call by its address.
     q = q_c.new_empty((1, 1, 1)).expand(x.shape[0], layer.num_heads, layer.qk_head_dim)
     st = dict(
@@ -170,6 +203,7 @@ def capture(layer, x: torch.Tensor, q_c: torch.Tensor):
         rows=c["rows"],
         cr=c["cr"],
         sl=c["sl"],
+        own=c["own"],
         eager=not _capturing(),
     )
     if st["eager"]:

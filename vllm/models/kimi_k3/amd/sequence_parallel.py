@@ -42,6 +42,7 @@ import torch
 from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.models.kimi_k3.amd.ops import sp_own_inputs
 from vllm.models.kimi_k3.amd.ops.weight_stream import Shard, WeightStream
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
@@ -908,18 +909,26 @@ def _layer(
         prefix_sum = None
     attn = layer.self_attn
     in_proj = _input_proj(attn) if not isinstance(x, QuantizedActivation) else None
+    shardq = None
     override_in: contextlib.AbstractContextManager
     if in_proj is not None:
         x_all, evs = sp.ag_async(x, "x")
         override_in = _Override(in_proj, _pipelined_input_proj(in_proj, evs, rows))
     else:
-        x_all, override_in = _first_rows(sp.ag(x), T), contextlib.nullcontext()
+        shardq = sp_shardq.begin(sp, rows, T)
+        own = None
+        if shardq is not None and not isinstance(x, QuantizedActivation):
+            own = sp_own_inputs.begin(sp, attn.mla_attn, x, rows, T)
+        if own is not None:
+            x_all, override_in = own.x, own
+        else:
+            x_all, override_in = _first_rows(sp.ag(x), T), contextlib.nullcontext()
+        del own
     result: list[torch.Tensor] = []
     kda_rows = envs.VLLM_K3_SP_ROW_PROJ & 2 and isinstance(
         attn, lin.KimiK3DeltaAttention
     )
     o_proj_forward = _o_proj_rows if kda_rows else _o_proj_rs
-    shardq = sp_shardq.begin(sp, rows, T) if in_proj is None else None
     o_fwd = sp_shardq.o_proj_forward(
         shardq, o_proj_forward(sp, attn.o_proj, rows, result), attn.o_proj, result
     )

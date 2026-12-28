@@ -61,6 +61,7 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
 )
 
 from . import akr_dsa
+from .ops import sp_own_inputs
 from .ops.fp4_indexer import (
     decode_layout,
     decode_tile_size,
@@ -397,6 +398,10 @@ def _fp4_indexer(
         return
     m = metadata[prefix]
     assert isinstance(m, DeepseekV32IndexerMetadata)
+    own_rows = None
+    if m.num_prefills and not shared_prefill_workspace:
+        own_rows = sp_shardq.own_topk_rows(prefix, q.shape[0], metadata)
+    sp_own_inputs.complete(prefix, q, own_rows, m.num_decode_tokens)
     # q_payload: the caller (the specialized decode's D1a) already stored the
     # keys, reset the top-k rows and quantized the query (MXFP4, with its FP32
     # head weights times weight_scale) for one tile of every decode row.
@@ -448,9 +453,7 @@ def _fp4_indexer(
                 interleave,
                 weight_scale,
                 shared_workspace=shared_prefill_workspace,
-                own_rows=None
-                if shared_prefill_workspace
-                else sp_shardq.own_topk_rows(prefix, q.shape[0], metadata),
+                own_rows=own_rows,
             )
     if m.num_decodes:
         decode = m.decode
