@@ -201,7 +201,9 @@ class _SPState:
         self.side.wait_stream(main)
         with torch.cuda.stream(self.side):
             for j in range(_CHUNKS):
-                own = self.comm.cols_chunk(x, "p", _CTAS_COLS, j, _CHUNKS, R)
+                # Chunk 0, and every chunk before a single product, has the GPU.
+                alone = one_piece or j == 0
+                own = self.comm.cols_chunk(x, "p", _CTAS_COLS, j, _CHUNKS, R, alone)
                 ev = torch.cuda.Event()
                 ev.record(self.side)
                 evs.append(ev)
@@ -1031,7 +1033,7 @@ def _moe_tail_kept(
 
     def cols(act=act):
         for j in range(_CHUNKS):
-            own[:] = [sp.comm.cols_chunk(act, "p", _CTAS_COLS, j, _CHUNKS, R)]
+            own[:] = [sp.comm.cols_chunk(act, "p", _CTAS_COLS, j, _CHUNKS, R, True)]
 
     ev_cols = sp.on_side(cols)
     main.wait_event(ev_lat)
