@@ -167,6 +167,28 @@ def _pack_valid_rows(
     tl.store(dest + start + slot, value, keep)
 
 
+def _kvgather_row_counts(
+    md: ROCMAiterMLASparseMetadata, indices: torch.Tensor, row0: int
+) -> torch.Tensor:
+    """Position after the last valid entry of each prefill row's top-k list.
+
+    A row's list is full or as long as the context the token sees, so the
+    counts depend on the token's position only: one pass serves every layer of
+    a step.
+    """
+    if md._row_counts is None:
+        md._row_counts = {}
+    key = (row0, *indices.shape)
+    counts = md._row_counts.get(key)
+    if counts is None:
+        end = torch.arange(
+            1, indices.shape[1] + 1, dtype=torch.int32, device=indices.device
+        )
+        counts = torch.where(indices >= 0, end, 0).amax(dim=1)
+        md._row_counts[key] = counts
+    return counts
+
+
 def _compact_dcp_indices(
     indices: torch.Tensor,
     counts: torch.Tensor | None = None,
@@ -695,6 +717,8 @@ class ROCMAiterMLASparseMetadata(SparseMLACommonMetadata):
 
     # Per-token page ids, cached on first use by the DCP score-only path.
     _dcp_token_pages: torch.Tensor | None = None
+    # Set by the first KV-gather layer of a step (_kvgather_row_counts).
+    _row_counts: dict[tuple[int, int, int], torch.Tensor] | None = None
 
     # Source buffer and index_epoch of paged_kv_indices; -1 before any remap.
     remapped_buf: object = None
@@ -1225,6 +1249,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
     def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
         super().process_weights_after_loading(act_dtype)
         self._shardq_strided_mla = None
+        self._row_count_mla = None
         if self.kv_per_tensor:
             from vllm.models.kimi_k3.amd.ops.flydsl_sparse_mla import (
                 flydsl_sparse_mla_fp8ds_fwd,
@@ -1253,6 +1278,27 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             # JIT the FlyDSL sparse MLA now, not on the first prefill that
             # reaches it (or never, inside a CUDA-graph capture).
             rocm_aiter_ops.flydsl_sparse_mla_warmup(self.num_heads)
+            if (
+                envs.VLLM_K3_MLA_ROW_COUNTS
+                and rocm_aiter_ops._FLYDSL_SPARSE_MLA
+                and rocm_aiter_ops._AITER_ENABLED
+                and self.dcp_world_size > 1
+            ):
+                try:
+                    from vllm.models.kimi_k3.amd.ops import flydsl_sparse_mla as mla
+
+                    topk = get_current_vllm_config().model_config.hf_text_config
+                    if mla.warmup_row_count_mla(
+                        self.num_heads, topk.index_topk, torch.cuda.current_device()
+                    ):
+                        self._row_count_mla = (
+                            mla.flydsl_sparse_mla_fp8ds_supported,
+                            mla.flydsl_sparse_mla_fp8ds_fwd,
+                        )
+                except Exception as exc:
+                    logger.warning_once(
+                        "Sparse MLA with row counts is unavailable (%s).", exc
+                    )
             if self.dcp_world_size > 1:
                 # The DCP branch attends every rank's heads (query gather).
                 rocm_aiter_ops.flydsl_sparse_mla_warmup(
@@ -1695,7 +1741,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     rows_u8, stride_rows, md, a, b, row0 + ra, rb - ra
                 )
                 if rb > ra:
-                    self._kvgather_consume(q[ra:rb], gathered, idx, out[ra:rb], layer)
+                    self._kvgather_consume(
+                        q[ra:rb], gathered, idx, out[ra:rb], layer, md, row0 + ra
+                    )
             return out
 
         gathered, idx = self._kvgather(rows_u8, stride_rows, md, 0, n_req, row0, t)
@@ -1707,7 +1755,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             dtype=md.attn_out_dtype,
             device=q.device,
         )
-        self._kvgather_consume(q, gathered, idx, out, layer)
+        self._kvgather_consume(q, gathered, idx, out, layer, md, row0)
         return out
 
     def _kvgather(
@@ -1779,6 +1827,8 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         indices: torch.Tensor,
         out: torch.Tensor,
         layer: AttentionLayer | None,
+        md: ROCMAiterMLASparseMetadata,
+        row0: int,
     ) -> None:
         """Attend with local heads, retaining the cache's numerical contract."""
         if self.kv_per_tensor:
@@ -1808,6 +1858,17 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             )
             out.copy_(padded_out[:, : q.shape[1]])
             return
+        if (
+            self._row_count_mla is not None
+            and q.shape[0] >= rocm_aiter_ops._FLYDSL_SPARSE_MLA_MIN_TOKENS
+        ):
+            supported, fwd = self._row_count_mla
+            counts = _kvgather_row_counts(md, indices, row0)
+            args = (q, gathered.unsqueeze(1), counts, indices.flatten())
+            kw = dict(out=out, kv_row_stride=indices.shape[1])
+            if supported(*args, **kw):
+                fwd(*args, self.scale, **kw)
+                return
         indptr = (
             torch.arange(q.shape[0] + 1, dtype=torch.int32, device=q.device)
             * indices.shape[1]

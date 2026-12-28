@@ -248,6 +248,7 @@ if TYPE_CHECKING:
     VLLM_K3_SP_ROW_PROJ: int = 0
     VLLM_K3_SP_WEIGHT_STREAM: bool = True
     VLLM_K3_SP_KEEP_TAIL: bool = False
+    VLLM_K3_MLA_ROW_COUNTS: bool = True
     VLLM_K3_SP_DSA_STREAM_MIN_ROWS: int = 1024
     VLLM_ROCM_K31_MEGA_MOE_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR: int = 0
@@ -1954,6 +1955,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rows, also those too small for the stream. Independent of bit 1 of
     # VLLM_K3_SP_ROW_PROJ.
     "VLLM_K3_SP_KEEP_TAIL": lambda: bool(int(os.getenv("VLLM_K3_SP_KEEP_TAIL", "0"))),
+    # KV-gather prefill: give the local-head sparse MLA each row's number of keys
+    # instead of letting the kernel scan 2048 ids for the last valid one. Same
+    # values, 12 to 14% faster at 7K to 10K rows. 0 switches it off.
+    "VLLM_K3_MLA_ROW_COUNTS": lambda: bool(
+        int(os.getenv("VLLM_K3_MLA_ROW_COUNTS", "1"))
+    ),
     # Padded rows a rank from which ShardQ's weights are streamed (the o_proj and
     # tail weights: 1024). 896 also streams them in the 7168 token step of 8 GPUs.
     "VLLM_K3_SP_DSA_STREAM_MIN_ROWS": lambda: int(

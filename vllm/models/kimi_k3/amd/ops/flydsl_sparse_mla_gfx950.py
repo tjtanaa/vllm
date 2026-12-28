@@ -492,8 +492,12 @@ def _guarded(pred, fn):
     _do()
 
 
-def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
+def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse, row_stride=0):
     """JIT launcher for one (heads, has_invalid, return_lse) configuration.
+
+    With row_stride > 0, row q starts at IDX[q * row_stride] and IPTR[q] is the
+    position after its last entry >= 0, so no scan looks for it. Entries < 0
+    before that position are masked, as with has_invalid.
 
     The latent tile lives in LDS as 4 column blocks (bytes 128b..128b + 128 of
     the record), filled directly by global_load ... lds (DMA) from 64-bit
@@ -506,7 +510,10 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
         raise ValueError(f"num_heads must be in [1, {MAX_HEADS}], got {H}")
     lds_bytes = _P_OFF + 4 * 16 * H * 16
     p_wave_bytes = 16 * H * 16  # P bytes per destination wave w'
-    name = f"sparse_mla_fp8ds_gfx950_h{H}_i{int(has_invalid)}_l{int(return_lse)}_flydsl"
+    name = f"sparse_mla_fp8ds_gfx950_h{H}_i{int(has_invalid)}_l{int(return_lse)}"
+    name += f"_s{row_stride}_flydsl" if row_stride else "_flydsl"
+    if row_stride and has_invalid:
+        raise ValueError("row counts replace has_invalid")
 
     @fx.struct
     class Smem:
@@ -569,8 +576,12 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
         base = _readfirstlane(fx.ptrtoint(lds.raw.ptr))
 
         # ---- this row's CSR slice (wave-uniform)
-        ip_beg = ip_t[qi]
-        ip_end = ip_t[qi + 1]
+        if const_expr(row_stride > 0):
+            ip_beg = qi * row_stride
+            ip_end = ip_beg + ip_t[qi]
+        else:
+            ip_beg = ip_t[qi]
+            ip_end = ip_t[qi + 1]
 
         # ---- Q prologue: lane (h = t, g) holds all 128 dims of block g as fp8 hi/lo.
         # Quantization runs after the tile-0 DMA issue.

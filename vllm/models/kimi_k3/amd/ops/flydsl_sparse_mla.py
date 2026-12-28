@@ -77,8 +77,10 @@ def flydsl_sparse_mla_fp8ds_heads_supported(num_heads, has_invalid=False):
 
 
 @functools.cache
-def _get_launcher(num_heads, has_invalid, return_lse):
-    return build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse)
+def _get_launcher(num_heads, has_invalid, return_lse, row_stride=0):
+    return build_sparse_mla_fp8ds_module(
+        num_heads, has_invalid, return_lse, row_stride
+    )
 
 
 @functools.cache
@@ -194,10 +196,11 @@ def flydsl_sparse_mla_fp8ds_supported(
     kv_scale, q_scale, attn_sink, the extra_* segment, the inverse-RoPE / MXFP8
     epilogue, kv_splits or skip_reduce is used, with dot_precision "bf16".
 
-    With kv_row_stride > 0, only the many-head kernel is supported: kv_indptr
+    With kv_row_stride > 0 (not together with has_invalid), kv_indptr
     holds T valid-prefix counts and kv_indices holds T * kv_row_stride slots.
-    Counts and the valid prefix are a caller contract, checked without a sync
-    by ShardQ's remapper, not by this host-only predicate.
+    For H <= 16 a count is the position after a row's last entry >= 0 (earlier
+    entries < 0 stay masked); the many-head kernel wants a prefix without any.
+    Both are a caller contract, not checked by this host-only predicate.
 
     Not checkable here (it would need a device read): the per-128 KV scales
     must be powers of two <= 2^7, which vLLM's fp8_ds_mla writer guarantees
@@ -269,7 +272,7 @@ def flydsl_sparse_mla_fp8ds_supported(
     if not isinstance(kv_row_stride, int) or kv_row_stride < 0:
         return False
     if kv_row_stride and (
-        (num_heads not in MH_HEADS and q.dtype != torch.float8_e4m3fn)
+        has_invalid
         or kv_indices.numel() != num_tokens * kv_row_stride
     ):
         return False
@@ -318,7 +321,7 @@ def flydsl_sparse_mla_fp8ds_fwd(
             ``kv_indices[kv_indptr[q] : kv_indptr[q + 1]]``; any length >= 0,
             no alignment needed. int64 is accepted and copied to int32.
         kv_indices: flat GLOBAL slot ids.
-        kv_row_stride: for the many-head kernel, consume padded rows directly.
+        kv_row_stride: consume padded rows directly.
             kv_indptr then holds T valid-prefix counts, each in [0, stride],
             and kv_indices holds T * stride slots. Zero retains CSR semantics.
         kv_per_tensor: Use 576-byte E4M3 rows; Q/K descales must be folded
@@ -393,7 +396,9 @@ def flydsl_sparse_mla_fp8ds_fwd(
             kv_per_tensor,
         )
     else:
-        launcher = _get_launcher(num_heads, bool(has_invalid), bool(return_lse))
+        launcher = _get_launcher(
+            num_heads, bool(has_invalid), bool(return_lse), kv_row_stride
+        )
     _run_compiled(
         launcher,
         q,
@@ -498,6 +503,24 @@ def warmup_shardq_strided_mla(
             1.0,
             torch.cuda.current_stream(dev),
         )
+    torch.accelerator.synchronize(dev)
+    return True
+
+
+@functools.cache
+def warmup_row_count_mla(num_heads: int, row_stride: int, device_index: int) -> bool:
+    """Compile and run the <= 16-head kernel for padded rows with given counts."""
+    if num_heads > MAX_HEADS or not _is_gfx950(device_index):
+        return False
+    dev = torch.device("cuda", device_index)
+    flydsl_sparse_mla_fp8ds_fwd(
+        torch.zeros((1, num_heads, 576), dtype=torch.bfloat16, device=dev),
+        torch.zeros((1, RECORD_BYTES), dtype=torch.uint8, device=dev),
+        torch.ones(1, dtype=torch.int32, device=dev),
+        torch.zeros(row_stride, dtype=torch.int32, device=dev),
+        1.0,
+        kv_row_stride=row_stride,
+    )
     torch.accelerator.synchronize(dev)
     return True
 

@@ -157,6 +157,32 @@ def test_flydsl_matches_triton(
         assert lse is None
 
 
+@pytest.mark.parametrize("num_tokens", [1, 300, 1100])
+@torch.inference_mode()
+def test_flydsl_row_counts_match_scan(flydsl_ops, num_tokens: int) -> None:
+    """Rows with their counts given equal, bit by bit, rows that are scanned."""
+    from vllm.models.kimi_k3.amd.ops import flydsl_sparse_mla as mla
+
+    gen = torch.Generator().manual_seed(num_tokens)
+    kv = _fp8_ds_mla_cache(3 * TOPK, gen).unsqueeze(1)
+    indptr, indices, has_invalid = _indices("fixed", num_tokens, 3 * TOPK, gen)
+    q = (torch.randn(num_tokens, 12, KV_LORA_RANK + ROPE_DIM, generator=gen) * 0.5).to(
+        "cuda", torch.bfloat16
+    )
+    rows = indices.view(num_tokens, TOPK)
+    # A masked entry inside a row stays masked.
+    rows[:, 0] = torch.where(rows[:, 1] >= 0, -1, rows[:, 0])
+    end = torch.arange(1, TOPK + 1, dtype=torch.int32, device="cuda")
+    counts = torch.where(rows >= 0, end, 0).amax(dim=1)
+    scan, _ = mla.flydsl_sparse_mla_fp8ds_fwd(
+        q, kv, indptr, indices, 0.04, has_invalid=has_invalid
+    )
+    given, _ = mla.flydsl_sparse_mla_fp8ds_fwd(
+        q, kv, counts, indices, 0.04, kv_row_stride=TOPK
+    )
+    assert torch.equal(scan.view(torch.int16), given.view(torch.int16))
+
+
 @torch.inference_mode()
 def test_flydsl_cache_past_4gib(flydsl_ops) -> None:
     """The non-DCP K3.1 call hands FlyDSL its whole packed block-row space,
