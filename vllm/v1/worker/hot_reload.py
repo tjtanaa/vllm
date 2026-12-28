@@ -316,6 +316,7 @@ def _replace(worker: "Worker", patches: list[Patch], revision: int) -> None:
     installed patches for `patches`."""
     # The new code may need more of it. The re-capture locks it again.
     current_workspace_manager().unlock()
+    torch.accelerator.synchronize()  # No graph may still run when it is freed.
     worker.release_cuda_graphs()
     AiterCustomAllreduce.release_graph_buffers()
     _exchange(worker, patches, revision)
