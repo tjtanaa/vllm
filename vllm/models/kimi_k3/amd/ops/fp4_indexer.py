@@ -406,9 +406,7 @@ def _own_logits(
         name
         for bad, name in (
             (
-                not supported(
-                    query.shape[1], num_seqs, max_query_len, query.shape[0]
-                ),
+                not supported(query.shape[1], num_seqs, max_query_len, query.shape[0]),
                 "the tile's rows / requests / heads",
             ),
             (weights.dtype != torch.float32, "head weights not fp32"),
@@ -430,6 +428,23 @@ def _own_logits(
         max_query_len,
     )
     return True
+
+
+def _wide_plan(heads: int, num_seqs: int, max_query_len: int) -> dict:
+    """AITER's grid for a wide decode tile (33 or more requests of 4 rows).
+
+    AITER sizes the launch from the table width (max_model_len), not from the real
+    lengths: single waves in 1024 workgroups. Real contexts of about 100K keys give
+    each wave a short walk, and four waves a workgroup share it better. Same scores.
+    """
+    if (
+        os.environ.get("VLLM_KIMI_INDEXER_WIDE_PLAN", "1") == "0"
+        or heads != 32
+        or max_query_len != 4
+        or not 32 < num_seqs <= 512
+    ):
+        return {}
+    return dict(num_warps=4, workgroups=512, out_nt=True)
 
 
 def score_paged(
@@ -484,6 +499,7 @@ def score_paged(
         heads=query.shape[1],
         page_size=64,
         max_seq_len=width,
+        **_wide_plan(query.shape[1], query_starts.numel() - 1, max_query_len),
     )
     return flydsl_pa_mqa_logits_fp4_rowgroup(
         plan,
