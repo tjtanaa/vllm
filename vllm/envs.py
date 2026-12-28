@@ -256,6 +256,7 @@ if TYPE_CHECKING:
     VLLM_K3_SP_SHARDQ: bool = False
     VLLM_K3_SP_DSA_OWN_INPUTS: bool = True
     VLLM_K3_SP_O_PROJ_ONE_PIECE: bool = True
+    VLLM_K3_SP_EARLY_INPUT: bool = True
     VLLM_K3_FUSED_INDEXER_PREP: bool = True
     VLLM_K3_INDEXER_SAMPLED_TOPK: bool = True
     VLLM_K3_INDEXER_LOGITS: bool = True
@@ -2003,6 +2004,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # in two pieces).
     "VLLM_K3_SP_O_PROJ_ONE_PIECE": lambda: bool(
         int(os.getenv("VLLM_K3_SP_O_PROJ_ONE_PIECE", "1"))
+    ),
+    # With VLLM_K3_SP_ROW_PROJ=1 or 3: the MoE tail finishes own rows in halves and
+    # sends the first half of a following KDA layer's input while it computes the
+    # second (0: the next layer makes and sends its input after the whole tail).
+    "VLLM_K3_SP_EARLY_INPUT": lambda: bool(
+        int(os.getenv("VLLM_K3_SP_EARLY_INPUT", "1"))
     ),
     # Kimi-K3.1 MXFP4 indexer on ROCm: fold the key LayerNorm and the top-k
     # -1 fill into the key quantize/store launch, and the FP32 head weight
