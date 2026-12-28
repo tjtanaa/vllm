@@ -65,6 +65,9 @@ _CTAS_COLS = 64
 # _CHUNKS. Pieces of 576 to 640 rows run at half the rate of the whole; outside
 # this range the exchange hidden beside the first piece is worth more.
 _ONE_PIECE_ROWS = range(1152, 1280 + 1)
+# Below this many own rows one product is faster too: 17 to 54 us a layer at 384
+# to 880 rows. Used only if VLLM_K3_SP_PROJ_STREAM_MIN_ROWS is below it.
+_ONE_PIECE_BELOW = 1024
 
 _state: "_SPState | None" = None
 
@@ -386,7 +389,10 @@ def _o_proj_rows(sp: _SPState, o_proj, rows: int, result: list):
     if whole is None:
         return _o_proj_rs(sp, o_proj, rows, result)
 
-    one = envs.VLLM_K3_SP_O_PROJ_ONE_PIECE and rows // sp.world in _ONE_PIECE_ROWS
+    own = rows // sp.world
+    one = envs.VLLM_K3_SP_O_PROJ_ONE_PIECE and (
+        own in _ONE_PIECE_ROWS or own < _ONE_PIECE_BELOW
+    )
 
     def forward(input_):
         out = sp.rows_gemm(input_, rows, whole, one)
@@ -1123,9 +1129,7 @@ def _layer(
     shardq = None
     override_in: contextlib.AbstractContextManager
     if in_proj is not None:
-        x_all, evs = (
-            sp.ag_async(x, "x") if early is None else (early.x_all, early.evs)
-        )
+        x_all, evs = sp.ag_async(x, "x") if early is None else (early.x_all, early.evs)
         override_in = _Override(in_proj, _pipelined_input_proj(in_proj, evs, rows))
     else:
         shardq = sp_shardq.begin(sp, rows, T)

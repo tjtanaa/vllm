@@ -230,20 +230,20 @@ def test_small_steps_take_the_old_path(monkeypatch):
     s._ptrs, s._ev, s.words, s.world = [(w, w.data_ptr())], {}, None, 8
     monkeypatch.setattr(ws, "_add_word", {(1,): lambda *a, **k: None})
     # ShardQ's weights start at fewer rows than the o_proj and tail weights.
-    s.begin_step(896 * 8)
-    assert not s.on_dsa and not s.on
-    monkeypatch.setenv("VLLM_K3_SP_DSA_STREAM_MIN_ROWS", "896")
-    s.begin_step(896 * 8)
+    s.begin_step(4992)
     assert s.on_dsa and not s.on
-    s.begin_step(896 * 8 - 128)
-    assert s.proj(w) is None
+    s.begin_step(4992 - 128)
+    assert not s.on_dsa and s.proj(w) is None
     s.ahead(0)  # issues nothing: this object has no side stream
     monkeypatch.setenv("VLLM_K3_SP_SHARDQ", "1")
-    rows = ws.STREAM_MIN_TOKENS
+    rows = 8192
     sp = SimpleNamespace(stream=s, world=8, own_rows=lambda rows: [])
-    assert sq.begin(sp, 896 * 8 - 128, 7000) is None
+    assert sq.begin(sp, 4992 - 128, 4800) is None
     s.begin_step(rows)
     assert s.proj(w) == "whole"
+    monkeypatch.setenv("VLLM_K3_SP_PROJ_STREAM_MIN_ROWS", "1025")
+    s.begin_step(rows)
+    assert s.on_dsa and s.proj(w) is None
     assert sq.begin(sp, rows, rows) is not None
     sp.stream = None  # weights kept on the GPU: ShardQ at every size
     assert sq.begin(sp, 128, 128) is not None

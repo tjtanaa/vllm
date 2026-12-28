@@ -51,9 +51,9 @@ logger = init_logger(__name__)
 #   ShardQ, against both off              +3.4 %   -6.4 %
 #   row projections, against ShardQ only           -3.7 %   -8.9 %    -9.1 %
 #   both, against both off                                            -22.6 %
-STREAM_MIN_TOKENS = 8192
-# The same as rows of one rank, which is what decides.
-STREAM_MIN_ROWS = STREAM_MIN_TOKENS // 8
+# This table is older than the kept MoE tail and own-row DSA inputs. With them
+# ShardQ pays from 5K tokens at TP8. The rows of one rank decide, see
+# VLLM_K3_SP_DSA_STREAM_MIN_ROWS and VLLM_K3_SP_PROJ_STREAM_MIN_ROWS.
 
 # Workgroups per peer, as in sp_collectives: fill the link, leave the GPU to the
 # experts beside the pull.
@@ -443,7 +443,7 @@ class WeightStream:
                     "went to the peers (weight reload or sleep mode)."
                 )
         own = rows // self.world
-        self.on = own >= STREAM_MIN_ROWS
+        self.on = own >= envs.VLLM_K3_SP_PROJ_STREAM_MIN_ROWS
         self.on_dsa = own >= envs.VLLM_K3_SP_DSA_STREAM_MIN_ROWS
         self._ev.clear()
         _add_word[(1,)](self.words, _Watchdog.BEGUN, num_warps=1)

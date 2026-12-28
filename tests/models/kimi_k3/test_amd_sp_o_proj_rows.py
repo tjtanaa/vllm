@@ -16,6 +16,8 @@ WORLD = 8
 @pytest.mark.parametrize(
     ("rows", "switch", "expected"),
     [
+        (7040, "1", True),
+        (7040, "0", False),
         (8192, "1", False),
         (9216, "1", True),
         (10240, "1", True),

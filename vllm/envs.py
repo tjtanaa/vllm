@@ -249,7 +249,8 @@ if TYPE_CHECKING:
     VLLM_K3_SP_WEIGHT_STREAM: bool = True
     VLLM_K3_SP_KEEP_TAIL: bool = False
     VLLM_K3_MLA_ROW_COUNTS: bool = True
-    VLLM_K3_SP_DSA_STREAM_MIN_ROWS: int = 1024
+    VLLM_K3_SP_DSA_STREAM_MIN_ROWS: int = 624
+    VLLM_K3_SP_PROJ_STREAM_MIN_ROWS: int = 1024
     VLLM_ROCM_K31_MEGA_MOE_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS: int = 1024
@@ -1486,8 +1487,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Mamba "align" mode with a KV connector: do not end prefill chunks at
     # scheduler-block (block size x DCP) boundaries when no state is kept there.
     "VLLM_MAMBA_SKIP_CONNECTOR_BLOCK_STOPS": lambda: (
-        os.getenv("VLLM_MAMBA_SKIP_CONNECTOR_BLOCK_STOPS", "0").lower()
-        in ("true", "1")
+        os.getenv("VLLM_MAMBA_SKIP_CONNECTOR_BLOCK_STOPS", "0").lower() in ("true", "1")
     ),
     # Local prefill cadence: while prefill is held, pass over waiting requests
     # that must compute, so that async KV loads behind them start in the hold
@@ -1963,10 +1963,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_K3_MLA_ROW_COUNTS": lambda: bool(
         int(os.getenv("VLLM_K3_MLA_ROW_COUNTS", "1"))
     ),
-    # Padded rows a rank from which ShardQ's weights are streamed (the o_proj and
-    # tail weights: 1024). 896 also streams them in the 7168 token step of 8 GPUs.
+    # Padded rows a rank from which ShardQ's weights are streamed. 624: from the
+    # 4992 token step of 8 GPUs. At 3072 tokens the pulls cost more than they save.
     "VLLM_K3_SP_DSA_STREAM_MIN_ROWS": lambda: int(
-        os.getenv("VLLM_K3_SP_DSA_STREAM_MIN_ROWS", "1024")
+        os.getenv("VLLM_K3_SP_DSA_STREAM_MIN_ROWS", "624")
+    ),
+    # The same for the weights of the row projections (KDA o_proj; the MoE tail if
+    # VLLM_K3_SP_KEEP_TAIL=0).
+    "VLLM_K3_SP_PROJ_STREAM_MIN_ROWS": lambda: int(
+        os.getenv("VLLM_K3_SP_PROJ_STREAM_MIN_ROWS", "1024")
     ),
     "VLLM_K3_SP_PREFILL_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_K3_SP_PREFILL_MIN_TOKENS", "4096")
