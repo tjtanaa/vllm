@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import pickle
+from array import array
+from dataclasses import replace as dc_replace
+
+import pytest
 import torch
 
 from vllm.multimodal.inputs import (
@@ -10,6 +15,7 @@ from vllm.multimodal.inputs import (
     PlaceholderRange,
 )
 from vllm.multimodal.utils import strip_covered_mm_data
+from vllm.pooling_params import PoolingParams
 from vllm.v1.core.sched.output import NewRequestData
 
 
@@ -42,6 +48,42 @@ def test_repr_with_multi_element_tensor() -> None:
 
     assert "prompt_embeds_shape=torch.Size([10, 768])" in repr(new_requests_data)
     assert "prompt_embeds_shape=torch.Size([10, 768])" in new_requests_data.anon_repr()
+
+
+@pytest.mark.parametrize("num_output_tokens", [0, 3])
+def test_pickle_sends_token_ids_as_array(num_output_tokens: int) -> None:
+    """The workers get the same ids, and the scheduler keeps its lists."""
+    prompt = list(range(163000, 163100))
+    prefill = prompt + list(range(num_output_tokens))
+    data = dc_replace(
+        _create_new_requests_data(None),
+        prompt_token_ids=prompt,
+        prefill_token_ids=prefill,
+    )
+    received = pickle.loads(pickle.dumps(data))
+    assert isinstance(received.prefill_token_ids, array)
+    assert received.prefill_token_ids.typecode == "i"
+    assert list(received.prefill_token_ids) == prefill
+    assert list(received.prompt_token_ids) == prompt
+    assert received.prompt_len == len(prompt)
+    assert data.prompt_token_ids is prompt and data.prefill_token_ids is prefill
+
+
+@pytest.mark.parametrize("field", ["mm_features", "pooling_params", "prefill"])
+def test_pickle_keeps_lists_outside_text_generation(field: str) -> None:
+    ids = [1, 2, 3]
+    data = dc_replace(
+        _create_new_requests_data(None), prompt_token_ids=ids, prefill_token_ids=ids
+    )
+    if field == "mm_features":
+        data.mm_features = [_mm_feature(0, 2)]
+    elif field == "pooling_params":
+        data.pooling_params = PoolingParams()
+    else:
+        data.prefill_token_ids = None
+    received = pickle.loads(pickle.dumps(data))
+    assert received.prompt_token_ids == ids
+    assert received.prefill_token_ids == data.prefill_token_ids
 
 
 def _mm_feature(offset: int, length: int) -> MultiModalFeatureSpec:
