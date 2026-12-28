@@ -64,19 +64,25 @@ _state: "_SPState | None" = None
 
 
 @triton.jit
-def _norm_cols(
-    x_ptr, ss_ptr, w_ptr, out_ptr, rows, N, FULL, eps,
-    BR: tl.constexpr, BN: tl.constexpr,
+def _norm_cat(
+    a_ptr, x_ptr, ss_ptr, w_ptr, out_ptr, rows, KA, N, FULL, eps,
+    BR: tl.constexpr, BC: tl.constexpr,
 ):  # fmt: skip
-    """RMSNorm of a column block given each row's full-width sum of squares."""
+    """[KA columns of a | RMSNorm of the N wide column block x], the norm given
+    each row's full-width sum of squares. KA is a multiple of BC."""
     r = tl.program_id(0) * BR + tl.arange(0, BR)
-    c = tl.arange(0, BN)
-    m = (r < rows)[:, None] & (c < N)[None, :]
-    off = r[:, None].to(tl.int64) * N + c[None, :]
-    x = tl.load(x_ptr + off, mask=m, other=0.0).to(tl.float32)
-    rs = tl.rsqrt(tl.load(ss_ptr + r, mask=r < rows, other=1.0) / FULL + eps)
-    w = tl.load(w_ptr + c, mask=c < N, other=0.0).to(tl.float32)
-    tl.store(out_ptr + off, (x * rs[:, None] * w[None, :]).to(tl.bfloat16), mask=m)
+    c = tl.program_id(1) * BC + tl.arange(0, BC)
+    row, m = r[:, None].to(tl.int64), (r < rows)[:, None]
+    if tl.program_id(1) * BC < KA:
+        out = tl.load(a_ptr + row * KA + c[None, :], mask=m, other=0.0)
+    else:
+        q = c - KA
+        x = tl.load(x_ptr + row * N + q[None, :], mask=m & (q < N)[None, :], other=0.0)
+        rs = tl.rsqrt(tl.load(ss_ptr + r, mask=r < rows, other=1.0) / FULL + eps)
+        w = tl.load(w_ptr + q, mask=q < N, other=0.0).to(tl.float32)
+        out = (x.to(tl.float32) * rs[:, None] * w[None, :]).to(tl.bfloat16)
+    K = KA + N
+    tl.store(out_ptr + row * K + c[None, :], out, mask=m & (c < K)[None, :])
 
 
 class _SPState:
@@ -380,6 +386,25 @@ def _up_proj_rows(sp: _SPState, runner) -> torch.Tensor:
         w = runner._k3_sp_up_proj = full[:, cols].contiguous()
         runner._k3_sp_norm_weight = t.norm.weight[cols].contiguous()
     return w
+
+
+def _joined_tail_weight(sp: _SPState, down, runner) -> torch.Tensor | None:
+    """[shared experts' down_proj | up_proj slice], or None if down_proj cannot
+    join. The slice becomes a view of it. down_proj keeps its own copy: decode
+    kernels read it contiguous."""
+    w = down.weight
+    if (
+        type(down.quant_method).__name__ != "UnquantizedLinearMethod"
+        or w.dtype != torch.bfloat16
+        or w.shape[1] % 64
+    ):
+        return None
+    joined = getattr(runner, "_k3_sp_tail", None)
+    if joined is None:
+        joined = torch.cat([w, _up_proj_rows(sp, runner)], dim=1)
+        runner._k3_sp_tail = joined
+        runner._k3_sp_up_proj = joined[:, w.shape[1] :]
+    return joined
 
 
 def _mega_routed_rows(
@@ -722,19 +747,24 @@ def _moe_tail(sp: _SPState, moe, runner, lat, x, ev_x, keep, rows, H, T, main):
     mlp = moe.shared_experts
     act = mlp.act_fn(mlp.gate_up_proj(x)[0])
     main.wait_event(ev_lat)
-    lat_norm = torch.empty_like(lat_cols)
-    norm = runner.routed_output_transform.norm
-    _norm_cols[(triton.cdiv(T, 8),)](
-        lat_cols, ss, runner._k3_sp_norm_weight, lat_norm, T, cw, lat.shape[1],
-        norm.variance_epsilon, BR=8, BN=triton.next_power_of_2(cw),
+    # The shared experts' down projection (partial: no all-reduce) and this
+    # rank's latent block times its up_proj slice have one output: one GEMM.
+    joined = _joined_tail_weight(sp, mlp.down_proj, runner)
+    kd = 0 if joined is None else act.shape[1]
+    tail_in = torch.empty(T, kd + cw, dtype=torch.bfloat16, device=sp.dev)
+    BC = 64 if kd % 256 else 256
+    _norm_cat[(cdiv(T, 8), cdiv(kd + cw, BC))](
+        act, lat_cols, ss, runner._k3_sp_norm_weight, tail_in, T, kd, cw,
+        lat.shape[1], runner.routed_output_transform.norm.variance_epsilon,
+        BR=8, BC=BC,
     )  # fmt: skip
 
     def shared_and_up(j):
-        # Chunk j of the shared experts' down projection (partial: no
-        # all-reduce) plus this rank's latent block times its up_proj slice.
         r = sp.chunk(j, rows)
+        if joined is not None:
+            return torch.mm(tail_in[r], joined.t())
         part = mlp.down_proj.quant_method.apply(mlp.down_proj, act[r], None)
-        return part.addmm_(lat_norm[r], up.t())
+        return part.addmm_(tail_in[r], up.t())
 
     out = sp.rs_pipelined(rows, H, shared_and_up)
     # keep (packed, gathered), x and lat were read on the side stream; the
