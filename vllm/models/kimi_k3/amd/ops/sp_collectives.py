@@ -896,7 +896,7 @@ class SPCollectives:
             num_warps=4,
         )
 
-    def ag_fields(self, vals, scales, ids, weights, k):
+    def ag_fields(self, vals, scales, ids, weights, *, k):
         """All-gather of the routed experts' inputs [R, .] of every rank in token
         order (block-cyclic in k chunks): 32-bit views of MXFP4 values, their
         scales, the expert ids and weights. One launch packs them into the

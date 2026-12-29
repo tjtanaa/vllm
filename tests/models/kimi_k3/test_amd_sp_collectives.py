@@ -99,7 +99,7 @@ def _worker(rank: int, world: int, port: int) -> None:
             for w in (448, 28, 14, 14)
         ]
         words = [w.to(torch.int32) for w in words]
-        for w, got in zip(words, comm.ag_fields(*words, k)):
+        for w, got in zip(words, comm.ag_fields(*words, k=k)):
             want = torch.empty(world, *w.shape, device=dev, dtype=torch.int32)
             dist.all_gather_into_tensor(want, w)
             want = want.view(world, k, Cr, -1).transpose(0, 1).reshape(ROWS, -1)

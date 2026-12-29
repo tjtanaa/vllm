@@ -861,7 +861,7 @@ def _gathered_routed_latent(
     one = envs.VLLM_K3_SP_PACK_FIELDS and L % 128 == 0 and k <= 32 and L <= 4096
     if one:
         words = [t.contiguous().view(torch.uint8).view(R, -1) for t in fields]
-        parts = sp.comm.ag_fields(*(t.view(torch.int32) for t in words), _CHUNKS)
+        parts = sp.comm.ag_fields(*(t.view(torch.int32) for t in words), k=_CHUNKS)
         keep = (*words, *parts)
     else:
         gathered, keep = _ag_packed(sp, fields, L, k)
