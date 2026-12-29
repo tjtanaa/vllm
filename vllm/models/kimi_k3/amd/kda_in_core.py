@@ -17,13 +17,14 @@ import logging
 import os
 import shutil
 import subprocess
+from typing import Any
 
 import torch
 
 logger = logging.getLogger(__name__)
 LO, HI, N, K = 113, 192, 6288, 7168
 SOURCE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "kda_in_core.cu")
-_PTRS = "fbw alog dtb cw cs state idx acc nw out".split()
+_PTRS = ["fbw", "alog", "dtb", "cw", "cs", "state", "idx", "acc", "nw", "out"]
 _lib = _failed = None
 _work: dict = {}
 
@@ -32,7 +33,7 @@ class Core(ctypes.Structure):
     _fields_ = (
         [(n, ctypes.c_void_p) for n in _PTRS]
         + [("cs_slot", ctypes.c_long), ("st_slot", ctypes.c_long)]
-        + [(n, ctypes.c_int) for n in "cs_pos idx_stride out_stride nseq".split()]
+        + [(n, ctypes.c_int) for n in ["cs_pos", "idx_stride", "out_stride", "nseq"]]
         + [("lbc", ctypes.c_float), ("eps", ctypes.c_float)]
     )
 
@@ -142,6 +143,7 @@ def run(layer, x, m, conv_state, state, accepted, out) -> bool:
         float(layer.o_norm.eps),
     )
     v = ctypes.c_void_p
+    assert _lib is not None
     r = _lib.kda_in_core(
         v(p(x)),
         x.stride(0),
@@ -174,8 +176,8 @@ def step(layer, x):
         and ctx.cudagraph_runtime_mode != CUDAGraphMode.FULL
     ):
         return None
-    m = ctx.attn_metadata
-    m = m.get(layer.prefix) if isinstance(m, dict) else None
+    metadata = ctx.attn_metadata
+    m: Any = metadata.get(layer.prefix) if isinstance(metadata, dict) else None
     if m is None or m.spec_sequence_masks is None or is_conv_state_dim_first():
         return None
     conv, state = layer.kv_cache

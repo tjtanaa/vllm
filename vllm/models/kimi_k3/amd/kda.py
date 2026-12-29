@@ -425,9 +425,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         self._kda_recover = self._akr_recoverssm and kda_recover.setup(self)
         if self.use_recoverssm:
             self.recoverssm_backend = "hip" if self._kda_recover else "triton"
-            logger.info_once(
-                "ROCm K3 RecoverSSM commit: %s.", self.recoverssm_backend
-            )
+            logger.info_once("ROCm K3 RecoverSSM commit: %s.", self.recoverssm_backend)
 
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:

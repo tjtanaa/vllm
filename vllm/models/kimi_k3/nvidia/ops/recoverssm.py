@@ -1013,9 +1013,7 @@ class KDARecoverSSMCommitContext:
         if self.backend == "hip":
             from vllm.models.kimi_k3.amd import kda_recover
 
-            if kda_recover.commit(
-                self, state_indices, batch, block_table is not None
-            ):
+            if kda_recover.commit(self, state_indices, batch, block_table is not None):
                 return
         state_ref = self.checkpoints[0]
         _, num_heads, value_dim, key_dim = state_ref.shape

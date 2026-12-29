@@ -28,13 +28,13 @@ _lib = _failed = None
 _work: dict = {}
 
 
+_PTRS = ["state", "corr", "kg", "state_pitch", "corr_pitch", "kg_pitch"]
+_PTRS += ["alog", "bias", "src", "len", "dst", "bdst", "blen"]
+
+
 class Commit(ctypes.Structure):
     _fields_ = (
-        [
-            (n, ctypes.c_void_p)
-            for n in "state corr kg state_pitch corr_pitch kg_pitch alog bias "
-            "src len dst bdst blen".split()
-        ]
+        [(n, ctypes.c_void_p) for n in _PTRS]
         + [("src_stride", ctypes.c_int), ("align", ctypes.c_int)]
         + [("bound", ctypes.c_float)]
     )
@@ -76,7 +76,7 @@ def _stream() -> ctypes.c_void_p:
 
 
 def in_proj(layer, x) -> torch.Tensor | None:
-    """x @ in_proj^T [rows, 6288]; None: nothing was launched."""
+    """X @ in_proj^T [rows, 6288]; None: nothing was launched."""
     if (
         not isinstance(x, torch.Tensor)
         or x.dim() != 2
@@ -95,9 +95,8 @@ def in_proj(layer, x) -> torch.Tensor | None:
     x_, w_, part_, ctr_, out_ = (
         ctypes.c_void_p(t.data_ptr()) for t in (x, w, part, ctr, out)
     )
-    r = _lib.kda_in_proj(
-        x_, x.stride(0), w_, part_, ctr_, out_, x.shape[0], _stream()
-    )
+    assert _lib is not None
+    r = _lib.kda_in_proj(x_, x.stride(0), w_, part_, ctr_, out_, x.shape[0], _stream())
     if r:
         raise RuntimeError(f"kda_in_proj: HIP error {r}")
     return out
