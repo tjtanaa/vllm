@@ -1147,7 +1147,9 @@ class Platform:
             )
 
         if cache_config.mamba_cache_mode == "align":
-            cache_config.mamba_block_size = cache_config.block_size
+            cache_config.mamba_block_size = cls._resolve_mamba_block_size(
+                vllm_config, get_mamba_prefill_checkpoint_alignment(vllm_config)
+            )
 
         if packed_block_size is not None:
             return
@@ -1173,6 +1175,49 @@ class Platform:
                 "exactly equal.",
                 mamba_padding_pct,
             )
+
+    @classmethod
+    def _resolve_mamba_block_size(
+        cls, vllm_config: "VllmConfig", checkpoint_alignment: int | None
+    ) -> int:
+        """Block size of aligned Mamba states: the attention block size or, with
+        ``VLLM_MAMBA_BLOCK_PER_MATCH_UNIT``, ``prefix_match_unit``.
+
+        A block holds one state whatever its token count, so a smaller block
+        needs no more memory per state. It needs prefill checkpoints: without
+        them every reusable state costs a stop of the prefill at its boundary.
+        Without DCP, blocks equal to the unit would turn fine-grained hits off
+        (``partial_hash_hits_enabled``).
+        """
+        from vllm import envs
+
+        cache_config = vllm_config.cache_config
+        block_size = cache_config.block_size
+        unit = cache_config.prefix_match_unit
+        if not envs.VLLM_MAMBA_BLOCK_PER_MATCH_UNIT or unit in (None, block_size):
+            return block_size
+        if (
+            checkpoint_alignment is None
+            or unit % checkpoint_alignment
+            or block_size % unit
+            or vllm_config.parallel_config.decode_context_parallel_size == 1
+        ):
+            logger.warning(
+                "VLLM_MAMBA_BLOCK_PER_MATCH_UNIT has no effect: it needs decode "
+                "context parallelism, and prefix_match_unit (%d) must divide the "
+                "attention block size (%d) and be a multiple of the prefill "
+                "checkpoint alignment of the Mamba layers (%s).",
+                unit,
+                block_size,
+                checkpoint_alignment,
+            )
+            return block_size
+        logger.info(
+            "Using Mamba cache blocks of %d tokens with attention blocks of %d.",
+            unit,
+            block_size,
+        )
+        return unit
 
     @classmethod
     def register_custom_kv_cache_specs(cls, vllm_config: "VllmConfig") -> None:

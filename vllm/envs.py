@@ -159,6 +159,7 @@ if TYPE_CHECKING:
     VLLM_PREFILL_ADMISSION_SHARE: float = 0.0
     VLLM_PREFILL_HOLD_LOAD_AHEAD: bool = False
     VLLM_MAMBA_SKIP_CONNECTOR_BLOCK_STOPS: bool = False
+    VLLM_MAMBA_BLOCK_PER_MATCH_UNIT: bool = False
     VLLM_ROCM_USE_AITER_LINEAR: bool = True
     VLLM_ROCM_USE_AITER_LINEAR_HIPBMM: bool = False
     VLLM_ROCM_USE_AITER_MOE: bool = True
@@ -1504,6 +1505,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # scheduler-block (block size x DCP) boundaries when no state is kept there.
     "VLLM_MAMBA_SKIP_CONNECTOR_BLOCK_STOPS": lambda: (
         os.getenv("VLLM_MAMBA_SKIP_CONNECTOR_BLOCK_STOPS", "0").lower() in ("true", "1")
+    ),
+    # Mamba "align" mode: size the Mamba cache blocks to prefix_match_unit and
+    # not to the attention block size, so that prompts can keep their state (and
+    # hits can land) at a finer unit without an extra prefill step.
+    "VLLM_MAMBA_BLOCK_PER_MATCH_UNIT": lambda: (
+        os.getenv("VLLM_MAMBA_BLOCK_PER_MATCH_UNIT", "0").lower() in ("true", "1")
     ),
     # Local prefill cadence: while prefill is held, pass over waiting requests
     # that must compute, so that async KV loads behind them start in the hold

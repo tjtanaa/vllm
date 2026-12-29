@@ -136,23 +136,26 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             num_spec=self.num_spec,
         )
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
-        spec = super().get_kv_cache_spec(vllm_config)
-        assert isinstance(spec, MambaSpec)
+    def get_prefill_checkpoint_alignment(self) -> int | None:
         # Only the fused path exports the checkpoint snapshots
         can_checkpoint = (
             self.use_prefill_checkpoint
             and self.kda_prefill_backend == "fused"
             and self.use_safe_gate
         )
+        return KDA_CHECKPOINT_ALIGNMENT if can_checkpoint else None
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
+        spec = super().get_kv_cache_spec(vllm_config)
+        assert isinstance(spec, MambaSpec)
+        checkpoint_alignment = self.get_prefill_checkpoint_alignment()
+        can_checkpoint = checkpoint_alignment is not None
         if can_checkpoint and vllm_config.cache_config.mamba_cache_mode == "align":
             logger.info_once("Kimi-K3 KDA prefill checkpoint enabled.")
         return replace(
             spec,
             num_prefill_checkpoint_blocks=int(can_checkpoint),
-            prefill_checkpoint_alignment=(
-                KDA_CHECKPOINT_ALIGNMENT if can_checkpoint else None
-            ),
+            prefill_checkpoint_alignment=checkpoint_alignment,
         )
 
     def __init__(
