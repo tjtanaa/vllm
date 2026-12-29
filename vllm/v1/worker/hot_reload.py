@@ -379,7 +379,7 @@ def _replace(worker: "Worker", patches: list[Patch], revision: int) -> None:
     # allocates buffers that it keeps: one of them pins the whole block.
     gc.collect()
     if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+        torch.accelerator.empty_cache()
     _exchange(worker, patches, revision)
 
 

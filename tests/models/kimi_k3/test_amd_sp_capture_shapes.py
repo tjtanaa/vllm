@@ -50,11 +50,21 @@ class _Layers(torch.nn.Module):
         return h, [h + i for i in AUX_LAYERS]
 
 
+def _gather(own: torch.Tensor) -> torch.Tensor:
+    return own.repeat(WORLD, 1)
+
+
 def _state() -> sequence_parallel._SPState:
     sp = object.__new__(sequence_parallel._SPState)
-    sp.rank, sp.world, sp.max_rows, sp.stream, sp.early_kv = 1, WORLD, 1 << 20, None, None
+    sp.rank, sp.world, sp.max_rows, sp.stream, sp.early_kv = (
+        1,
+        WORLD,
+        1 << 20,
+        None,
+        None,
+    )
     sp.comm = SimpleNamespace(begin_forward=lambda: None, copies=None)
-    sp.ag = lambda x: x.repeat(WORLD, 1)  # type: ignore[method-assign]
+    sp.ag = _gather  # type: ignore[method-assign]
     return sp
 
 
@@ -100,7 +110,9 @@ def _capture(monkeypatch, sizes=SIZES, short_full=False):
         input_ids=torch.arange(n), positions=torch.arange(n), is_padding=torch.ones(n)
     )
     state = SimpleNamespace(prepare_dummy_inputs=lambda *a: {})
-    m.capture(model, state, buffers, None, None, [], None, use_aux_hidden_state_outputs=True)
+    m.capture(
+        model, state, buffers, None, None, [], None, use_aux_hidden_state_outputs=True
+    )
     return m, model
 
 

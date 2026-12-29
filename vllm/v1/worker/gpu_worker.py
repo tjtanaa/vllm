@@ -975,12 +975,12 @@ class Worker(WorkerBase):
             for block in segment["blocks"]:
                 if block["state"] == "inactive":
                     sizes.append(block["size"])
-        free, total = torch.cuda.mem_get_info()
-        reserved = torch.cuda.memory_reserved()
+        free, total = torch.accelerator.get_memory_info()
+        reserved = torch.accelerator.memory_reserved()
         cap = torch.cuda.get_per_process_memory_fraction() * total
         report = dict(
             reserved=reserved,
-            peak_reserved=torch.cuda.max_memory_reserved(),
+            peak_reserved=torch.accelerator.max_memory_reserved(),
             live=torch.accelerator.memory_allocated(),
             room=max(0, cap - reserved),
             largest_free_piece=max(idle[True], default=0),
