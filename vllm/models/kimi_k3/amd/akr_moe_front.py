@@ -96,17 +96,24 @@ class Comm:
 
 
 @functools.cache
-def _split_kernel(tiles: int, xcd_local: bool, world: int, shared_down: bool):
+def _split_kernel(
+    tiles: int, xcd_local: bool, world: int, shared_down: bool, low: bool = False
+):
     from vllm.models.kimi_k3.amd.ops.third_party.moe_front import split, split_low
 
-    if tiles <= LOW_TILES and world == 8 and xcd_local and _on("MOE_FRONT_LOW"):
-        split = split_low
-    return split.compile_front(tiles, 4, int(xcd_local), world, sd=int(shared_down))
+    form = split_low if low and xcd_local else split
+    return form.compile_front(tiles, 4, int(xcd_local), world, sd=int(shared_down))
+
+
+def low_on() -> bool:
+    """Whether split_low.py takes its rows. Read at every call, so that a hot swap of
+    this function changes the kernel."""
+    return _on("MOE_FRONT_LOW")
 
 
 def _launch_split(
     comm, x, w_down, w_router, bias, codes, scales, top_w, top_id, aux, w_shared,
-    act, w_shared_down, shared, ws,
+    act, w_shared_down, shared, ws, low,
 ):  # fmt: skip
     down, router = _kernels()
     m = x.shape[0]
@@ -115,7 +122,8 @@ def _launch_split(
     partial, count, slabs, flags, sort_ws, shared_slabs = ws
     down._run(
         _split_kernel(
-            (m + 15) // 16, down._xcd_local(x.device), comm.world, shared is not None
+            (m + 15) // 16, down._xcd_local(x.device), comm.world, shared is not None,
+            low,
         ),
         p(x), p(w_down) + first, p(codes), p(scales), p(codes), p(partial), p(count),
         p(w_router), p(slabs), p(flags), p(bias), p(top_w), p(top_id), p(sort_ws),
@@ -154,14 +162,16 @@ class Front:
         shared_slabs = z(56 * 4 * 2 * top * 1024, torch.uint8)
         # The kernels keep their call tags in these buffers, so a buffer belongs to one
         # kernel: the flags to a tile count and form, the sort workspace to a row count.
+        # split_low.py has its own, so that a hot swap may go to split.py and back.
         slabs, flags = {}, {}
         self.ws = {}
-        for m in rows:
+        low = [(m, True) for m in rows if self.low_fits(m)]
+        for m, is_low in [(m, False) for m in rows] + low:
             tiles = (m + 15) // 16
-            key = (tiles, self.shared_down(m))
+            key = (tiles, self.shared_down(m), is_low)
             if key not in flags:
                 slabs[key], flags[key] = z(4 * 16 * tiles * EXPERTS), z(512)
-            self.ws[m] = (
+            self.ws[m, is_low] = (
                 partial,
                 count,
                 slabs[key],
@@ -169,6 +179,9 @@ class Front:
                 z(router.WORKSPACE_WORDS if m <= MAX_M else split.WIDE_WORKSPACE),
                 shared_slabs,
             )
+
+    def low_fits(self, m: int) -> bool:
+        return self.comm is not None and self.comm.world == 8 and m <= 16 * LOW_TILES
 
     def shared_down(self, m: int) -> bool:
         if m > MAX_M:
@@ -196,15 +209,16 @@ class Front:
         )  # fmt: skip
         w_out = shared.down_proj.weight.data
         if self.comm is not None:
-            _launch_split(self.comm, *head, w_out, out, self.ws[m])
+            low = self.low_fits(m) and low_on()
+            _launch_split(self.comm, *head, w_out, out, self.ws[m, low], low)
         elif inside:
             from vllm.models.kimi_k3.amd.ops.third_party.moe_front import fsh
 
-            fsh.launch(*head, w_out, out, self.ws[m])
+            fsh.launch(*head, w_out, out, self.ws[m, False])
         else:
             from vllm.models.kimi_k3.amd.ops.third_party.moe_front import frh
 
-            frh.launch(*head, self.ws[m])
+            frh.launch(*head, self.ws[m, False])
         return codes, scales, out if inside else shared.down_proj(act)[0]
 
 
