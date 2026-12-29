@@ -457,6 +457,10 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
 
+    def may_load_async(self, request: "Request") -> bool:
+        # A READ is synchronous: the step that schedules the request waits for it.
+        return self.mode == MoRIIOMode.WRITE and super().may_load_async(request)
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,

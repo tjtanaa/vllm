@@ -679,7 +679,9 @@ class PrefillHold:
         sched = self._scheduler
         return filter(
             sched._can_start_waiting,
-            itertools.chain(sched.kv_holding_waiting, sched.waiting),
+            itertools.chain(
+                sched.kv_holding_waiting, sched.waiting, sched.async_kv_waiting
+            ),
         )
 
     def _num_blocks_to_admit(self, request: "Request", cached_tokens: int) -> int:

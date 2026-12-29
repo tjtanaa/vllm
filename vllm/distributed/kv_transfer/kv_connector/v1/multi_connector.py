@@ -528,6 +528,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def take_failed_requests(self) -> set[str]:
         return set().union(*(c.take_failed_requests() for c in self._connectors))
 
+    def may_load_async(self, request: "Request") -> bool:
+        return any(c.may_load_async(request) for c in self._connectors)
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> MultiKVConnectorMetadata:

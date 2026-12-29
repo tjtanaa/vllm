@@ -21,7 +21,11 @@ from vllm.config import (
 from vllm.platforms import current_platform
 from vllm.v1.request import RequestStatus
 
-from .utils import create_request, create_scheduler
+from .utils import (
+    create_model_runner_output,
+    create_request,
+    create_scheduler,
+)
 
 mori_available = importlib.util.find_spec("mori") is not None
 pytestmark = pytest.mark.skipif(
@@ -364,3 +368,53 @@ def test_failed_signal_retry_ends_on_timeout_or_cancel(monkeypatch, cancel):
     finally:
         pair.prefill.shutdown()
         pair.decode.shutdown()
+
+
+def _fill(pair):
+    """Give the only running slot to a local request that keeps decoding."""
+    pair.decode.max_num_active_reqs = 1
+    pair.decode.scheduler_config.max_num_inflight_kv_loads = 1
+    local = create_request(num_tokens=BLOCK, max_tokens=64, block_size=BLOCK)
+    pair.decode.add_request(local)
+    return local, pair.decode.schedule()
+
+
+def test_write_load_starts_while_batch_full_and_survives_abort():
+    """D allocates and notifies P with no free slot; an abort keeps the blocks
+    until the WRITE has landed, and only then may the next load start."""
+    pair = _Pair()
+    local, output = _fill(pair)
+    first, second = pair.legs()[0], pair.legs()[0]
+    for request in (first, second):
+        pair.decode.add_request(request)
+
+    def step(output, **kwargs):
+        pair.decode.update_from_output(
+            output, create_model_runner_output([local], **kwargs)
+        )
+        return pair.decode.schedule()
+
+    output = step(output)
+    assert first.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert pair.held(first) == 5
+    assert pair.notifies == [first.kv_transfer_params["transfer_id"]]
+
+    pair.decode.finish_requests(first.request_id, RequestStatus.FINISHED_ABORTED)
+    output = step(output)
+    assert first.request_id in pair.decode.requests and pair.held(first) == 5
+    assert second.status == RequestStatus.WAITING
+
+    step(output, finished_recving={first.request_id})
+    assert first.request_id not in pair.decode.requests
+    assert second.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert pair.decode.running == [local]
+
+
+def test_read_does_not_use_the_async_load_queue():
+    """A READ is synchronous, so it needs a running slot as before."""
+    pair = _Pair(read_mode=True)
+    _fill(pair)
+    decode, _ = pair.legs()
+    pair.decode.add_request(decode)
+    assert list(pair.decode.waiting) == [decode]
+    assert not pair.decode.async_kv_waiting
