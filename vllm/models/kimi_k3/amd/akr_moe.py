@@ -274,6 +274,7 @@ def prepare(moe) -> bool:
         return False
     expert_placement.addresses_taken("the MoE layer states")
     weights = lib.moe_weights(*w)
+    akr_moe_front.pack_scales(weights)
     gate_w, bias = moe.gate.weight, moe.gate.e_score_correction_bias
     router_ok = akr_switch.on("ROUTER") and not akr_config.unsupported_reason(
         "moe",
