@@ -76,7 +76,16 @@ def test_one_launch_selects_the_same_keys(monkeypatch, rank, own_rows):
     q = torch.randn((token, 32, 128), dtype=torch.bfloat16, device="cuda")
     weights = torch.rand((token, 32), dtype=torch.bfloat16, device="cuda")
     outs = []
-    for switch in ("0", "1"):
+    empty = torch.empty
+
+    def short(shape, *args, **kw):  # no room for more than 40 rows of logits
+        if kw.get("dtype") == torch.float32 and shape[0] > 40:
+            raise torch.OutOfMemoryError("test")
+        return empty(shape, *args, **kw)
+
+    monkeypatch.setattr(prefill, "_MIN_TILE", 16)
+    for switch, alloc in (("0", empty), ("1", empty), ("0", short), ("1", short)):
+        monkeypatch.setattr(torch, "empty", alloc)
         monkeypatch.setenv("VLLM_KIMI_INDEXER_ONE_LAUNCH", switch)
         plans = [prefill._prepare_chunk(c, ranks, rank, 1) for c in chunks]
         metadata = SimpleNamespace(
@@ -89,4 +98,5 @@ def test_one_launch_selects_the_same_keys(monkeypatch, rank, own_rows):
         launched = metadata.one_launch is not None and metadata.one_launch[0]
         assert bool(launched) == (switch == "1")
         outs.append(out)
-    torch.testing.assert_close(outs[1], outs[0], rtol=0, atol=0)
+    for other in outs[1:]:
+        torch.testing.assert_close(other, outs[0], rtol=0, atol=0)

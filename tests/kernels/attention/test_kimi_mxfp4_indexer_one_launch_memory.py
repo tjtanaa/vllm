@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from vllm.models.kimi_k3.amd.ops import fp4_indexer_one_launch as one_launch
+from vllm.models.kimi_k3.amd.ops import fp4_indexer_prefill as prefill
 
 MAX_LOGITS = 2 * 1024**3
 RANKS = 8
@@ -111,3 +112,37 @@ def test_amd_kernels_without_packed_logits_is_not_served(monkeypatch, packed):
         assert one_launch._packed_scorer() is packed
     finally:
         one_launch._packed_scorer.cache_clear()
+
+
+@pytest.mark.parametrize("room, tile", [(2048, 2048), (2047, 1024), (300, 256)])
+def test_logits_tiles_shrink_when_memory_is_short(monkeypatch, room, tile):
+    """One rank's error would leave the other ranks waiting in the step."""
+    empty = torch.empty
+
+    def alloc(shape, **kw):
+        if shape[0] > room:
+            raise torch.OutOfMemoryError("test")
+        return empty(shape, **{**kw, "device": "meta"})
+
+    monkeypatch.setattr(torch, "empty", alloc)
+    ends = torch.arange(4000)
+    queries = [
+        prefill.FP4QueryPlan(a, b, ends[a:b] * 0, ends[a:b])
+        for a, b in ((0, 2048), (2048, 4000))
+    ]
+    plan = SimpleNamespace(queries=queries, page_table=None)
+    parts = list(prefill._query_tiles(plan, 640, "cpu", None))
+    assert [q.start for q, _ in parts] == [0] + [q.end for q, _ in parts[:-1]]
+    assert parts[-1][0].end == 4000
+    assert torch.cat([q.row_ends for q, _ in parts]).equal(ends)
+    assert all(x.shape == (q.end - q.start, 640) for q, x in parts)
+    assert max(x.shape[0] for _, x in parts) == tile
+
+
+def test_no_room_for_the_smallest_logits_tile(monkeypatch):
+    def alloc(*args, **kw):
+        raise torch.OutOfMemoryError("test")
+
+    monkeypatch.setattr(torch, "empty", alloc)
+    with pytest.raises(torch.OutOfMemoryError):
+        prefill.empty_logits(2048, 640, "cpu")

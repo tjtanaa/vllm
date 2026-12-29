@@ -8,6 +8,7 @@ from typing import Any
 import torch
 
 from vllm.distributed import get_dcp_group
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerPrefillMetadata
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
@@ -15,6 +16,9 @@ from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from .. import akr_config
 from .. import akr_indexer_prefill as akr
 from .fp4_indexer import quantize_queries
+
+logger = init_logger(__name__)
+_MIN_TILE = 128  # rows of a logits tile that has to fit
 
 
 @dataclass(frozen=True)
@@ -323,6 +327,53 @@ def stage_keys(cache, chunk, world, interleave, all_cu=None, buffers=None):
     return payload, scales
 
 
+def empty_logits(rows: int, width: int, device) -> torch.Tensor:
+    """[rows, width] fp32, or fewer rows if that does not fit: the caller goes tile
+    by tile. An error on one rank would leave the others waiting in the step."""
+    while True:
+        try:
+            return torch.empty((rows, width), device=device, dtype=torch.float32)
+        except torch.OutOfMemoryError:
+            if rows <= _MIN_TILE:
+                raise
+            # whole workgroups of the scorer (8 rows)
+            rows = max(_MIN_TILE, triton.cdiv(rows, 16) * 8)
+            logger.warning_once(
+                "Kimi-K3 indexer prefill: too little memory for a logits tile, "
+                "taking smaller ones. Lower --kv-cache-memory-bytes."
+            )
+
+
+def _query_tiles(plan, width, device, logits_buffer):
+    """(query, its logits buffer): the plan's queries, cut where memory is short."""
+    if not plan.queries:
+        return
+    rows = max(query.end - query.start for query in plan.queries)
+    if logits_buffer is not None:
+        logits = logits_buffer[: rows * width].view(rows, width)
+    elif plan.page_table is None:
+        logits = empty_logits(rows, width, device)
+    else:  # aiter's schedule is made for the whole query
+        logits = torch.empty((rows, width), device=device, dtype=torch.float32)
+    tile = logits.shape[0]
+    for query in plan.queries:
+        count = query.end - query.start
+        if count <= tile:
+            yield query, logits[:count]
+            continue
+        for a in range(0, count, tile):
+            b = min(a + tile, count)
+            part = replace(
+                query,
+                start=query.start + a,
+                end=query.start + b,
+                row_starts=query.row_starts[a:b],
+                row_ends=query.row_ends[a:b],
+                order=None,
+            )
+            yield part, logits[: b - a]
+
+
 def prefill_indexer(
     q,
     weights,
@@ -373,16 +424,10 @@ def prefill_indexer(
     from aiter.ops.topk import top_k_per_row_prefill
 
     page_table = plan.page_table
-    for query in plan.queries:
+    for query, logits in _query_tiles(plan, width, q.device, logits_buffer):
         start, end = query.start, query.end
         starts, ends = query.row_starts, query.row_ends
         qp, qs = quantize_queries(q[start:end])
-        if logits_buffer is None:
-            logits = torch.empty(
-                (end - start, width), device=q.device, dtype=torch.float32
-            )
-        else:
-            logits = logits_buffer[: (end - start) * width].view(end - start, width)
         score_args = (qp, qs, weights[start:end], payload, scales, starts, ends, logits)
         if use_score and not akr_config.call_unsupported(
             "indexer", mxfp4_prefill_score_unsupported_reason(*score_args, weight_scale)

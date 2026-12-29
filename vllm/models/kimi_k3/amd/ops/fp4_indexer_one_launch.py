@@ -180,7 +180,7 @@ def prefill_one_launch(
         mxfp4_prefill_topk,
     )
 
-    from .fp4_indexer_prefill import _max_logits_bytes, stage_keys
+    from .fp4_indexer_prefill import _max_logits_bytes, empty_logits, stage_keys
 
     # Built once a step, for all layers of the attention group.
     if metadata.one_launch is None or metadata.one_launch[1] != own_rows:
@@ -201,11 +201,9 @@ def prefill_one_launch(
     weights = weights.index_select(0, geometry.rows)
     total = geometry.rows.numel()
     mine = torch.empty((total, out.shape[1]), dtype=out.dtype, device=device)
-    logits = torch.empty(
-        (min(total, geometry.tile), geometry.pitch), device=device, dtype=torch.float32
-    )
-    for start in range(0, total, geometry.tile):
-        tile = slice(start, min(start + geometry.tile, total))
+    logits = empty_logits(min(total, geometry.tile), geometry.pitch, device)
+    for start in range(0, total, logits.shape[0]):
+        tile = slice(start, min(start + logits.shape[0], total))
         scored = logits[: tile.stop - tile.start]
         mxfp4_prefill_score(
             *quantize_queries(q[tile]),
