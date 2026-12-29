@@ -1568,9 +1568,14 @@ class SimpleCPUOffloadScheduler:
         if not self.cpu_coordinator.enable_partial_hash_hits:
             return None
         assert self._gpu_block_pool is not None
-        boundary_tokens = (
-            request.num_prompt_tokens // self.hash_block_size * self.hash_block_size
+        # A prompt that ends on a hash boundary has its key one unit earlier.
+        manager = self.cpu_coordinator.single_type_managers[self.fa_gidx]
+        token_limit = (
+            request.num_prompt_tokens
+            if manager.use_eagle
+            else request.num_prompt_tokens - 1
         )
+        boundary_tokens = token_limit // self.hash_block_size * self.hash_block_size
         if boundary_tokens == 0 or boundary_tokens > request.num_computed_tokens:
             return None
         if boundary_tokens % self.fa_block_size == 0:
