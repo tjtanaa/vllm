@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import threading
+from array import array
+from collections.abc import Callable
 from typing import Any, cast
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.media.connector import merge_media_io_kwargs
@@ -13,6 +17,7 @@ from vllm.renderers.chat_utils import (
 )
 from vllm.tokenizers.hf import HfTokenizer
 from vllm.utils.async_utils import make_async
+from vllm.utils.cache import LRUCache
 
 from .base import BaseRenderer
 from .inputs import DictPrompt
@@ -143,6 +148,35 @@ def _normalize_k3_tool_messages(
     return normalized
 
 
+def _cache_text_pieces(
+    encode: Callable[..., list[int]], max_tokens: int
+) -> Callable[..., list[int]]:
+    """Cache the token ids of chat segments.
+
+    K3 encodes each segment on its own, so its ids do not depend on the
+    neighbours and an unchanged chat history gives the same ids. The lock is
+    for `tokenizer.encode` calls from outside the renderer's worker thread.
+    """
+    lock = threading.Lock()
+    # The 16 stands for the key and the entry of short segments.
+    cache = LRUCache[tuple[str, bool], array](
+        max_tokens, getsizeof=lambda ids: len(ids) + 16
+    )
+
+    def encode_cached(text: str, allow_special_tokens: bool = True) -> list[int]:
+        key = (text, allow_special_tokens)
+        with lock:
+            ids = cache.get(key)
+        if ids is None:
+            ids = array("i", encode(text, allow_special_tokens=allow_special_tokens))
+            if len(ids) + 16 <= max_tokens:
+                with lock:
+                    cache[key] = ids
+        return ids.tolist()
+
+    return encode_cached
+
+
 class KimiK3Renderer(BaseRenderer[HfTokenizer]):
     """Render chat prompts with Kimi K3's Python XTML encoding.
 
@@ -159,6 +193,15 @@ class KimiK3Renderer(BaseRenderer[HfTokenizer]):
             if self.model_config.hf_config.model_type == "kimi_k31"
             else _K3_THINKING_EFFORTS
         )
+        max_tokens = envs.VLLM_KIMI_K3_TOKEN_CACHE
+        if (
+            max_tokens > 0
+            and tokenizer is not None
+            and hasattr(tokenizer, "_encode_text_piece")
+        ):
+            tokenizer._encode_text_piece = _cache_text_pieces(
+                tokenizer._encode_text_piece, max_tokens
+            )
         self._apply_chat_template_async = make_async(
             self._apply_chat_template, executor=self._executor
         )
