@@ -142,8 +142,15 @@ class SdmaCopies:
     symmetric memory of torch.distributed is not known to the copy call)."""
 
     def __init__(
-        self, rank: int, mine: int, peers: dict[int, int], dev: torch.device
+        self,
+        rank: int,
+        mine: int,
+        peers: dict[int, int],
+        dev: torch.device,
+        second: bool = False,
     ):
+        """second: the other engine of every link. Copies of two objects must not
+        wait in one engine's queue: it runs them in the order of the host."""
         lib = self.lib = ctypes.CDLL("libhsa-runtime64.so.1")
         p, u32, u64 = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64
         lib.hsa_amd_pointer_info.argtypes = [p, p, p, p, p]
@@ -158,8 +165,10 @@ class SdmaCopies:
         self.me = self._agent(mine)
         agents = {r: self._agent(a) for r, a in peers.items()} | {rank: self.me}
         self.peers = {
-            r: (agents[r], self._engines(agents, r)[rank]) for r in sorted(peers)
+            r: (agents[r], self._engines(agents, r)[rank] << second)
+            for r in sorted(peers)
         }
+        assert not second or len(peers) < 8
         # All made here: a forward under capture cannot fill the table.
         self.slots = [_Slot(self._signal, len(peers)) for _ in range(_SLOTS)]
         self.tables = torch.tensor([x.table for x in self.slots], device=dev)
@@ -253,16 +262,19 @@ class SdmaCopies:
 
     def queue(self, jobs: list) -> None:
         for slot, copies in jobs:
-            go, done = self.slots[slot].next_pair()
-            for r, dst, src, size in copies:
-                agent, engine = self.peers[r]
-                self._check(
-                    self.lib.hsa_amd_memory_async_copy_on_engine(
-                        dst, self.me, src, agent, size, 1, ctypes.byref(go), done,
-                        engine, True,
-                    ),
-                    "copy",
-                )  # fmt: skip
+            self.copy(*self.slots[slot].next_pair(), copies)
+
+    def copy(self, go: _Handle, done: _Handle, copies: list) -> None:
+        """copies: one (rank, to, from, bytes) a peer; they wait for go."""
+        for r, dst, src, size in copies:
+            agent, engine = self.peers[r]
+            self._check(
+                self.lib.hsa_amd_memory_async_copy_on_engine(
+                    dst, self.me, src, agent, size, 1, ctypes.byref(go), done,
+                    engine, True,
+                ),
+                "copy",
+            )  # fmt: skip
 
     def pull(self, blocks: list[tuple[int, int]], rows: int, N: int, ctas: int) -> None:
         """blocks[r]: (address of rank r's [rows, N] BF16 block, where it goes).

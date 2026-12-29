@@ -714,6 +714,8 @@ class ROCMAiterMLASparseMetadata(SparseMLACommonMetadata):
 
     # Host copy of the prefill requests' context lengths.
     prefill_seq_lens: tuple[int, ...] = ()
+    # And their query rows in this step.
+    prefill_query_lens: tuple[int, ...] = ()
 
     # Per-token page ids, cached on first use by the DCP score-only path.
     _dcp_token_pages: torch.Tensor | None = None
@@ -947,6 +949,10 @@ class ROCMAiterMLASparseMetadataBuilder(
             )
         starts = np.asarray(common_attn_metadata.query_start_loc_cpu, dtype=np.int32)
         seg_lengths = np.diff(starts[: num_reqs + 1])
+        if num_prefills:
+            metadata.prefill_query_lens = tuple(
+                np.diff(starts)[num_decodes : num_decodes + num_prefills].tolist()
+            )
         req_id_per_token = np.repeat(
             np.arange(seg_lengths.shape[0], dtype=np.int32), seg_lengths
         )
@@ -1758,6 +1764,16 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         self._kvgather_consume(q, gathered, idx, out, layer, md, row0)
         return out
 
+    @staticmethod
+    def early_kv():
+        """The fetch of cached KV ahead of its layer, if a model runs one."""
+        if not envs.VLLM_K3_SP_EARLY_KV_MIB:
+            return None
+        from vllm.models.kimi_k3.amd import sequence_parallel
+
+        state = sequence_parallel._state
+        return state.early_kv if state is not None else None
+
     def _kvgather(
         self,
         rows_u8: torch.Tensor,
@@ -1799,7 +1815,16 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             cache[a] = start, total, slots
         start, total, slots = cache[a]
         # [w * total, B]
-        gathered = get_dcp_group().all_gather(rows_u8.index_select(0, slots), dim=0)
+        gathered = None
+        early = self.early_kv() if b - a == md.num_prefills else None
+        if early is not None:
+            gathered = early.gather(
+                rows_u8, stride_rows, md, slots, total, get_dcp_group()
+            )
+        if gathered is None:
+            gathered = get_dcp_group().all_gather(
+                rows_u8.index_select(0, slots), dim=0
+            )
 
         # Global top-k positions -> rows of the gathered buffer.
         idx = torch.empty((t, md.topk_tokens), dtype=torch.int32, device=dev)

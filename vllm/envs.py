@@ -266,6 +266,7 @@ if TYPE_CHECKING:
     VLLM_K3_SP_COLS_NEXT_LOAD: bool = True
     VLLM_K3_SP_PACK_FIELDS: bool = True
     VLLM_K3_SP_SDMA_PULL: int = 0
+    VLLM_K3_SP_EARLY_KV_MIB: int = 0
     VLLM_K3_SP_DRAFT_OWN_ROWS: bool = False
     VLLM_K3_SP_MOE_SORT: bool = True
     VLLM_K3_FUSED_INDEXER_PREP: bool = True
@@ -2075,6 +2076,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # buffers; 4 alone makes them and gathers by kernels, so that a hot swap can set
     # the other bits.
     "VLLM_K3_SP_SDMA_PULL": lambda: int(os.getenv("VLLM_K3_SP_SDMA_PULL", "0")),
+    # With VLLM_K3_SP_PREFILL: copy engines fetch the cached KV of the next sparse
+    # layer beside the KDA layers before it. The value is the staging buffer in MiB a
+    # rank (656 bytes a row; steps with longer contexts gather as before); a buffer
+    # of TP size times that comes with it. 0: off.
+    "VLLM_K3_SP_EARLY_KV_MIB": lambda: int(os.getenv("VLLM_K3_SP_EARLY_KV_MIB", "0")),
     # With VLLM_K3_SP_PREFILL and a DSpark drafter: project the target's auxiliary
     # hidden states on own rows and gather the result, instead of gathering every
     # state. Keeps the drafter's whole context projection (514 MB a GPU).

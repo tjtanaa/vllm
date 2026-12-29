@@ -43,6 +43,7 @@ from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.models.kimi_k3.amd.ops import sp_own_inputs
+from vllm.models.kimi_k3.amd.ops.early_kv import EarlyKV
 from vllm.models.kimi_k3.amd.ops.moe_sort import prefill_sort
 from vllm.models.kimi_k3.amd.ops.weight_stream import Shard, WeightStream
 from vllm.triton_utils import tl, triton
@@ -120,6 +121,9 @@ class _SPState:
             self.dev,
             sdma_tp=tp if envs.VLLM_K3_SP_SDMA_PULL else None,
         )
+        self.early_kv: EarlyKV | None = None
+        if mib := envs.VLLM_K3_SP_EARLY_KV_MIB:
+            self.early_kv = EarlyKV(tp, self.dev, mib << 20)
         self.side = torch.cuda.Stream(priority=-1)
         # Whole weights read from the peers (_weight_stream); None: kept on the GPU.
         self.stream: WeightStream | None = None
@@ -136,16 +140,29 @@ class _SPState:
         """Start of a forward: where the host queues its engine copies."""
         from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 
-        copies = self.comm.copies
-        if copies is None:
+        copies, kv = self.comm.copies, self.early_kv
+        if copies is None and kv is None:
             return
-        self.engines = envs.VLLM_K3_SP_SDMA_PULL
         cap = BreakableCUDAGraphCapture.current()
-        if cap is not None and cap._capturing:
-            copies.begin(cap.add_eager)
-        else:
+        capturing = cap is not None and cap._capturing
+        hooks: list = []
+        if copies is not None:
+            self.engines = envs.VLLM_K3_SP_SDMA_PULL
             # A graph of one piece has no host step at replay: kernels then.
-            copies.begin(None, on=not torch.cuda.is_current_stream_capturing())
+            on = capturing or not torch.cuda.is_current_stream_capturing()
+            copies.begin(hooks.append if capturing else None, on=on)
+        if kv is not None:
+            kv.begin(replay=capturing)
+        if capturing:
+
+            def at_replay():
+                for hook in hooks:
+                    hook()
+                if kv is not None and BreakableCUDAGraphCapture.current() is None:
+                    kv.start(parts, sum(map(len, parts)))
+
+            parts = kv.parts if kv is not None else []
+            cap.add_eager(at_replay)
 
     def on_side(self, fn) -> torch.cuda.Event:
         """Run fn on the side stream after all work issued so far. Tensors it
@@ -457,9 +474,10 @@ def _o_proj_rs(sp: _SPState, o_proj, rows: int, result: list):
     return forward
 
 
-def _pipelined_input_proj(linear, evs, rows: int):
+def _pipelined_input_proj(linear, evs, rows: int, join=None):
     """Forward of the attention's first projection, consuming its all-gathered
-    input chunk by chunk as the chunks land (unquantized weights only)."""
+    input chunk by chunk as the chunks land (unquantized weights only). join: an
+    event of other side work, waited for behind the last product."""
 
     def forward(x):
         T = x.shape[0]
@@ -470,6 +488,8 @@ def _pipelined_input_proj(linear, evs, rows: int):
             main.wait_event(ev)
             r = slice(min(j * C, T), min((j + 1) * C, T))
             torch.mm(x[r], linear.weight.t(), out=out[r])
+        if join is not None:
+            main.wait_event(join)
         return (out, None) if linear.return_bias else out
 
     return forward
@@ -1219,8 +1239,14 @@ def _layer(
         x_all, evs = (
             sp.ag_async(x, "x", engines) if early is None else (early.x_all, early.evs)
         )
-        override_in = _Override(in_proj, _pipelined_input_proj(in_proj, evs, rows))
+        # The links are idle from the last pull to the first push of o_proj.
+        fired = sp.on_side(sp.early_kv.fire) if sp.early_kv is not None else None
+        override_in = _Override(
+            in_proj, _pipelined_input_proj(in_proj, evs, rows, fired)
+        )
     else:
+        if sp.early_kv is not None:
+            sp.early_kv.sparse_layer()
         shardq = sp_shardq.begin(sp, rows, T)
         own = None
         if shardq is not None and not isinstance(x, QuantizedActivation):
