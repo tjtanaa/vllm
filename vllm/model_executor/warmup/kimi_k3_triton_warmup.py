@@ -226,6 +226,9 @@ def kimi_k3_triton_warmup(worker: Worker) -> None:
         layer = _get_kda_layer(worker, "vllm.models.kimi_k3.amd.kda")
         if layer is not None:
             _warm_gluon_chunk_kda(layer, worker.model_config.dtype)
+            from vllm.models.kimi_k3.amd import akr_moe
+
+            akr_moe.warm_stock(worker.get_model(), worker.vllm_config)
         return
     if not current_platform.is_cuda():
         return

@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The first stock MoE forward may come from a request, with no vLLM config set."""
 
+import contextlib
 import sys
 from types import SimpleNamespace
 
 import torch
 
+from vllm import forward_context
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -16,7 +18,13 @@ from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
 from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
     MoEPrepareAndFinalizeNoDPEPModular,
 )
-from vllm.models.kimi_k3.amd import latent_moe_runner, linear
+from vllm.models.kimi_k3.amd import (
+    akr_moe,
+    akr_moe_front,
+    akr_switch,
+    latent_moe_runner,
+    linear,
+)
 from vllm.models.kimi_k3.amd.latent_moe_runner import (
     KimiLatentPrepare,
     ROCmLatentMoERunner,
@@ -111,3 +119,47 @@ def test_lora_keeps_the_routed_input_unsharded(monkeypatch):
     assert not latent_moe_runner.enable_quantized_routed_input(
         SimpleNamespace(routed_input_transform=projection)
     )
+
+
+def test_start_runs_the_stock_layer_above_the_front(monkeypatch):
+    """Every multiple of 16 rows above 192, at counts that the front does not take."""
+    calls = []
+
+    class Moe(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate = torch.nn.Linear(8, 4)
+            self._akr_state = object()
+
+        def forward(self, x):
+            assert forward_context.is_forward_context_available()
+            calls.append(x.shape[0])
+
+    @contextlib.contextmanager
+    def context(attn_metadata, vllm_config, num_tokens):
+        with forward_context.override_forward_context(object()):
+            yield
+
+    monkeypatch.setattr(linear, "KimiMoE", Moe)
+    monkeypatch.setattr(forward_context, "set_forward_context", context)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(akr_switch, "on", lambda name: True)
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=384)
+    )
+    model = torch.nn.Sequential(Moe(), Moe())
+
+    small = SimpleNamespace(rows=frozenset(range(4, 193, 4)))
+    monkeypatch.setattr(akr_moe_front, "front", small)
+    akr_moe.warm_stock(model, config)
+    assert calls == []
+
+    wide = SimpleNamespace(rows=frozenset(range(4, 385, 4)))
+    monkeypatch.setattr(akr_moe_front, "front", wide)
+    akr_moe.warm_stock(model, config)
+    assert calls == list(range(207, 384, 16))
+    assert not wide.rows.intersection(calls)
+
+    monkeypatch.setattr(akr_switch, "on", lambda name: False)
+    akr_moe.warm_stock(model, config)
+    assert len(calls) == 12
