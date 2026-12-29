@@ -67,6 +67,8 @@ def test_k3_kda_forward_returns_output_projection_storage() -> None:
         o_proj=_TupleProjection(projected),
         _forward=fill_core_output,
         _akr_decode=None,  # the amd_kernels fused decode route is off
+        _kda_in_core=False,
+        _kda_recover=False,
     )
     attention._fb_proj = functools.partial(KimiK3DeltaAttention._fb_proj, attention)
 
