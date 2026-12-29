@@ -612,3 +612,34 @@ def warm_tail(moe) -> None:
                 eps,
             )
     torch.accelerator.synchronize()
+
+
+@torch.inference_mode()
+def warm_stock(model: torch.nn.Module, vllm_config) -> None:
+    """Dummy calls of one stock MoE layer at the row counts the wide front leaves to it.
+
+    The wide front takes every graph size, so no other start-up step runs the stock
+    layer above MAX_M and the first live one would compile its kernels. aiter pads the
+    rows to a multiple of 16: one odd count for each multiple. Collective."""
+    from vllm.forward_context import set_forward_context
+    from vllm.models.kimi_k3.amd.linear import KimiMoE
+
+    top = min(
+        akr_moe_front.WIDE_MAX_M, vllm_config.scheduler_config.max_num_batched_tokens
+    )
+    front = akr_moe_front.front
+    if front is None or max(front.rows) <= MAX_M or not akr_switch.on("STOCK_WARM"):
+        return
+    moe = next(
+        m
+        for m in model.modules()
+        if isinstance(m, KimiMoE) and m._akr_state is not None
+    )
+    w = moe.gate.weight
+    rows = [m - 1 for m in range(MAX_M + 16, top + 1, 16) if m - 1 not in front.rows]
+    for m in rows:
+        x = torch.zeros(m, w.shape[1], dtype=torch.bfloat16, device=w.device)
+        with set_forward_context(None, vllm_config, num_tokens=m):
+            moe(x)
+    torch.accelerator.synchronize()
+    logger.info("Kimi-K3 stock MoE layer warmed up at %d row counts", len(rows))

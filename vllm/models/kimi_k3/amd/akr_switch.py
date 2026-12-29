@@ -20,6 +20,8 @@ SWITCHES: dict[str, str] = {
     "EXPERTS": "moe",
     "DOWN_QUANT": "gemm",  # gemm/bf16_common.bf16_latent_down_mxfp4_quant
     "LATENT_AR": "moe",  # moe/latent_moe_common.allreduce_latent_rmsnorm_up_proj
+    # start-up calls of the stock layer above 192 rows (akr_moe.warm_stock)
+    "STOCK_WARM": "moe",
     "SLOT_FOLD": "moe",  # 16-slot sum folded into the latent AR (M <= 64)
     "ATTNRES_AR": "norm",  # norm/attnres_rmsnorm_common (allreduce_attnres_rmsnorm)
     # shared experts on the aux stream inside the akr MoE chain (else inline)
