@@ -112,7 +112,14 @@ class AiterCustomAllreduce:
     def should_custom_rs(self, inp: torch.Tensor, dim: int) -> bool:
         return self._impl.should_custom_rs(inp, dim)
 
-    def custom_all_gather(self, inp: torch.Tensor, dim: int = 0) -> torch.Tensor | None:
+    def custom_all_gather(
+        self, inp: torch.Tensor, dim: int = 0, out: torch.Tensor | None = None
+    ) -> torch.Tensor | None:
+        if out is not None:
+            # What AITER's custom_all_gather runs outside a graph, into `out`.
+            return self._impl.all_gather_unreg(
+                inp.view(torch.float32), out=out.view(torch.float32), dim=dim
+            ).view(inp.dtype)
         return self._impl.custom_all_gather(inp, dim=dim)
 
     def custom_reduce_scatter(

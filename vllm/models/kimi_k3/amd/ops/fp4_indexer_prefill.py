@@ -330,6 +330,13 @@ def stage_keys(cache, chunk, world, interleave, all_cu=None, buffers=None):
 def empty_logits(rows: int, width: int, device) -> torch.Tensor:
     """[rows, width] fp32, or fewer rows if that does not fit: the caller goes tile
     by tile. An error on one rank would leave the others waiting in the step."""
+    from vllm.models.kimi_k3.amd.ops import prefill_scratch
+
+    scratch = prefill_scratch.current()
+    if scratch is not None:
+        logits = scratch.logits(rows, width, min(rows, _MIN_TILE))
+        if logits is not None:
+            return logits
     while True:
         try:
             return torch.empty((rows, width), device=device, dtype=torch.float32)

@@ -42,7 +42,7 @@ import torch
 from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
-from vllm.models.kimi_k3.amd.ops import sp_own_inputs
+from vllm.models.kimi_k3.amd.ops import prefill_scratch, sp_own_inputs
 from vllm.models.kimi_k3.amd.ops.early_kv import EarlyKV
 from vllm.models.kimi_k3.amd.ops.moe_sort import prefill_sort
 from vllm.models.kimi_k3.amd.ops.weight_stream import Shard, WeightStream
@@ -124,6 +124,7 @@ class _SPState:
         self.early_kv: EarlyKV | None = None
         if mib := envs.VLLM_K3_SP_EARLY_KV_MIB:
             self.early_kv = EarlyKV(tp, self.dev, mib << 20)
+        self.scratch = prefill_scratch.create(self.dev)
         self.side = torch.cuda.Stream(priority=-1)
         # Whole weights read from the peers (_weight_stream); None: kept on the GPU.
         self.stream: WeightStream | None = None

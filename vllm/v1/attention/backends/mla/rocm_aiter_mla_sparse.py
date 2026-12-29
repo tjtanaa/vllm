@@ -1750,6 +1750,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     self._kvgather_consume(
                         q[ra:rb], gathered, idx, out[ra:rb], layer, md, row0 + ra
                     )
+                del gathered  # its buffer serves the next group
             return out
 
         gathered, idx = self._kvgather(rows_u8, stride_rows, md, 0, n_req, row0, t)
@@ -1822,9 +1823,13 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 rows_u8, stride_rows, md, slots, total, get_dcp_group()
             )
         if gathered is None:
-            gathered = get_dcp_group().all_gather(
-                rows_u8.index_select(0, slots), dim=0
-            )
+            sent = rows_u8.index_select(0, slots)
+            if envs.VLLM_K3_SP_PREFILL_SCRATCH_MIB:
+                from vllm.models.kimi_k3.amd.ops import prefill_scratch
+
+                gathered = prefill_scratch.gather_rows(get_dcp_group(), sent)
+            else:
+                gathered = get_dcp_group().all_gather(sent, dim=0)
 
         # Global top-k positions -> rows of the gathered buffer.
         idx = torch.empty((t, md.topk_tokens), dtype=torch.int32, device=dev)

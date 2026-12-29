@@ -68,7 +68,12 @@ def _rank(rank, sent, monkeypatch, a, b):
             [1, 2, 3, 4, 5, 298],
         ]
     )
-    impl = SimpleNamespace(dcp_world_size=W, dcp_rank=rank, topk_indices_buffer=top)
+    impl = SimpleNamespace(
+        dcp_world_size=W,
+        dcp_rank=rank,
+        topk_indices_buffer=top,
+        early_kv=lambda: None,
+    )
     row0 = 1 + a
     t = 5 - row0 if b == n else b - a
     _, idx = mod.ROCMAiterMLASparseImpl._kvgather(

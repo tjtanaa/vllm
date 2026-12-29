@@ -262,7 +262,9 @@ class DeviceCommunicatorBase:
     def resume(self) -> None:
         """Restore memory released by ``suspend`` (default: no-op)."""
 
-    def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    def all_gather(
+        self, input_: torch.Tensor, dim: int = -1, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
         if dim < 0:
             # Convert negative dim to positive.
             dim += input_.dim()
@@ -272,8 +274,10 @@ class DeviceCommunicatorBase:
         # torch.compile . see https://github.com/pytorch/pytorch/issues/138795
         output_size = (input_size[0] * self.world_size,) + input_size[1:]
         # Allocate output tensor.
-        output_tensor = torch.empty(
-            output_size, dtype=input_.dtype, device=input_.device
+        output_tensor = (
+            torch.empty(output_size, dtype=input_.dtype, device=input_.device)
+            if out is None
+            else out.view(output_size)
         )
         # All-gather.
         dist.all_gather_into_tensor(output_tensor, input_, group=self.device_group)

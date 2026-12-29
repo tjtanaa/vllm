@@ -19,9 +19,10 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize("rank", [0, 7])
 def test_one_launch_selects_the_same_keys(monkeypatch, rank, own_rows):
     """Requests of several lengths, one of them cut into two chunks of rows."""
-    from vllm.models.kimi_k3.amd import akr_config
+    from vllm.models.kimi_k3.amd import akr_config, sequence_parallel
     from vllm.models.kimi_k3.amd import akr_indexer_prefill as akr
     from vllm.models.kimi_k3.amd.ops import fp4_indexer_prefill as prefill
+    from vllm.models.kimi_k3.amd.ops.prefill_scratch import PrefillScratch
 
     monkeypatch.setattr(akr_config, "on", lambda name: True)
     if not (akr.score_on() and akr.topk_on()):
@@ -84,7 +85,18 @@ def test_one_launch_selects_the_same_keys(monkeypatch, rank, own_rows):
         return empty(shape, *args, **kw)
 
     monkeypatch.setattr(prefill, "_MIN_TILE", 16)
-    for switch, alloc in (("0", empty), ("1", empty), ("0", short), ("1", short)):
+    scratch = PrefillScratch(8 << 20, torch.device("cuda"), debug=True)
+    state = SimpleNamespace(scratch=scratch)
+    monkeypatch.setenv("VLLM_K3_SP_PREFILL_SCRATCH_MIB", "8")
+    for switch, alloc, shared in (
+        ("0", empty, None),
+        ("1", empty, None),
+        ("0", short, None),
+        ("1", short, None),
+        ("0", empty, state),
+        ("1", empty, state),
+    ):
+        monkeypatch.setattr(sequence_parallel, "_state", shared)
         monkeypatch.setattr(torch, "empty", alloc)
         monkeypatch.setenv("VLLM_KIMI_INDEXER_ONE_LAUNCH", switch)
         plans = [prefill._prepare_chunk(c, ranks, rank, 1) for c in chunks]
@@ -95,6 +107,10 @@ def test_one_launch_selects_the_same_keys(monkeypatch, rank, own_rows):
         prefill.prefill_chunks(
             q, weights, None, out, metadata, ranks, 1, 0.5, own_rows=own_rows
         )
+        if shared is not None:
+            # Behind the launches, without a wait: the layer's KV gather.
+            assert scratch.served["logits"]
+            assert scratch.kv(1024, 656, torch.uint8) is not None
         launched = metadata.one_launch is not None and metadata.one_launch[0]
         assert bool(launched) == (switch == "1")
         outs.append(out)

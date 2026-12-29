@@ -267,6 +267,8 @@ if TYPE_CHECKING:
     VLLM_K3_SP_PACK_FIELDS: bool = True
     VLLM_K3_SP_SDMA_PULL: int = 0
     VLLM_K3_SP_EARLY_KV_MIB: int = 0
+    VLLM_K3_SP_PREFILL_SCRATCH_MIB: int = 0
+    VLLM_K3_SP_PREFILL_SCRATCH_DEBUG: bool = False
     VLLM_K3_SP_DRAFT_OWN_ROWS: bool = False
     VLLM_PROMPT_IDS_AS_ARRAY: bool = True
     VLLM_K3_SP_MOE_SORT: bool = True
@@ -2082,6 +2084,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rank (656 bytes a row; steps with longer contexts gather as before); a buffer
     # of TP size times that comes with it. 0: off.
     "VLLM_K3_SP_EARLY_KV_MIB": lambda: int(os.getenv("VLLM_K3_SP_EARLY_KV_MIB", "0")),
+    # With VLLM_K3_SP_PREFILL: size in MiB of one buffer that the key search's logits
+    # and the sparse layers' KV gather take in turn, made at start (2048 holds the
+    # largest logits tile and the gather of 3.2M context tokens; it grows for a larger
+    # gather). 0: each is allocated when needed.
+    "VLLM_K3_SP_PREFILL_SCRATCH_MIB": lambda: int(
+        os.getenv("VLLM_K3_SP_PREFILL_SCRATCH_MIB", "0")
+    ),
+    # Fill that buffer with 0xFF whenever it changes hands, to expose a stale read.
+    "VLLM_K3_SP_PREFILL_SCRATCH_DEBUG": lambda: bool(
+        int(os.getenv("VLLM_K3_SP_PREFILL_SCRATCH_DEBUG", "0"))
+    ),
     # With VLLM_K3_SP_PREFILL and a DSpark drafter: project the target's auxiliary
     # hidden states on own rows and gather the result, instead of gathering every
     # state. Keeps the drafter's whole context projection (514 MB a GPU). 1 at start

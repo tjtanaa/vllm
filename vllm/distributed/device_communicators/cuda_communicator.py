@@ -492,24 +492,28 @@ class CudaCommunicator(DeviceCommunicatorBase):
             return None
         return ca_comm.custom_reduce_scatter(input_.contiguous())
 
-    def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    def all_gather(
+        self, input_: torch.Tensor, dim: int = -1, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
         # Route uniform dim-0 all-gathers through NVLS symmetric memory when
         # enabled (mirrors reduce_scatter); otherwise fall back to the
         # PyNccl/base-class all-gather. Sequence parallelism's
         # gather-before-GEMM uses dim=0 with tp-aligned (uniform) shards.
+        # `out` holds the result of a dim-0 gather, where the backend can take it;
+        # the choice of the backend does not depend on it.
         if dim < 0:
             dim += input_.dim()
         if dim == 0 and should_nccl_symm_mem_ag_rs():
             return self._all_gather_symm_mem(input_.contiguous())
 
         if self._dcp_ag_candidate:
-            output = self._dcp_aiter_all_gather(input_, dim)
+            output = self._dcp_aiter_all_gather(input_, dim, out)
             if output is not None:
                 return output
 
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
-            return super().all_gather(input_, dim)
+            return super().all_gather(input_, dim, out)
 
         # Reuse the group's existing communicator for every gather dimension.
         # Both backends use the same conversion for nonzero dimensions.
@@ -517,12 +521,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
             not envs.VLLM_ROCM_ALL_GATHER_USE_PYNCCL
             or not ncclDataTypeEnum.supports_torch_dtype(input_.dtype)
         ):
-            return super().all_gather(input_, dim)
+            return super().all_gather(input_, dim, out)
 
         input_size = input_.size()
         output_size = (input_size[0] * self.world_size,) + input_size[1:]
-        output_tensor = torch.empty(
-            output_size, dtype=input_.dtype, device=input_.device
+        output_tensor = (
+            torch.empty(output_size, dtype=input_.dtype, device=input_.device)
+            if out is None
+            else out.view(output_size)
         )
         pynccl_comm.all_gather(output_tensor, input_.contiguous())
         output_tensor = output_tensor.reshape((self.world_size,) + input_size)
@@ -900,7 +906,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return self._resolve_dcp_ag_comm()
 
     def _dcp_aiter_all_gather(
-        self, input_: torch.Tensor, dim: int
+        self, input_: torch.Tensor, dim: int, out: torch.Tensor | None = None
     ) -> torch.Tensor | None:
         """Byte-exact all-gather over the TP AITER comm; None means fall back.
 
@@ -939,7 +945,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     scope="global",
                 )
             return None
-        gathered = comm.custom_all_gather(payload, dim=0 if outer == 1 else 1)
+        if out is not None:
+            out = out.view(-1).view(torch.int32)
+        gathered = comm.custom_all_gather(payload, 0 if outer == 1 else 1, out)
         if gathered is None:
             return None
         if not self._dcp_ag_logged_aiter:
