@@ -113,6 +113,9 @@ def _start_copy_own_wait(
     if pid == 0:
         while _peek(done) > 0:
             pass
+        # Every wave polls: without the barrier a late one sees the pair armed
+        # again and waits forever.
+        tl.debug_barrier()
         tl.atomic_xchg(done, PEERS)
         tl.atomic_xchg(go, 1)
         tl.atomic_add(count, 1)
