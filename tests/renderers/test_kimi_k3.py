@@ -384,3 +384,52 @@ async def test_render_messages_async_returns_token_prompt():
 
     assert prompt == {"prompt_token_ids": [4, 5]}
     assert conversation[0]["role"] == "user"
+
+
+class SegmentTokenizer(StubTokenizer):
+    """Encodes one segment per message, like the model's tokenizer."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.encoded: list[tuple[str, bool]] = []
+
+    def _encode_text_piece(self, text, allow_special_tokens=True) -> list[int]:
+        self.encoded.append((text, allow_special_tokens))
+        return [ord(c) + 1000 * allow_special_tokens for c in text]
+
+    def apply_chat_template(self, conversation, **kwargs) -> list[int]:
+        ids: list[int] = []
+        for message in conversation:
+            ids += self._encode_text_piece(message["role"], allow_special_tokens=True)
+            ids += self._encode_text_piece(
+                message["content"], allow_special_tokens=False
+            )
+        return ids
+
+
+@pytest.mark.parametrize("max_tokens", [0, 40, 10_000])
+def test_token_cache_keeps_ids_and_encodes_new_text_only(monkeypatch, max_tokens):
+    chat: list[Any] = [
+        {"role": "user", "content": "first"},
+        # Same text as a role: the special-token flag is part of the key.
+        {"role": "assistant", "content": "user"},
+    ]
+    turns = [chat, [*chat, {"role": "user", "content": "x" * 50}], chat]
+    expected = [SegmentTokenizer().apply_chat_template(t) for t in turns]
+
+    monkeypatch.setenv("VLLM_KIMI_K3_TOKEN_CACHE", str(max_tokens))
+    tokenizer = SegmentTokenizer()
+    renderer = _make_renderer(tokenizer)
+    got = [renderer.render_messages(t, ChatParams())[1] for t in turns]
+
+    assert [p["prompt_token_ids"] for p in got] == expected
+    if max_tokens == 10_000:
+        assert tokenizer.encoded == [
+            ("user", True),
+            ("first", False),
+            ("assistant", True),
+            ("user", False),
+            ("x" * 50, False),
+        ]
+    if max_tokens == 0:
+        assert len(tokenizer.encoded) == 14
