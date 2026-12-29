@@ -310,17 +310,19 @@ def _engine_worker(rank: int, world: int, port: int) -> None:
             assert torch.equal(out, want.reshape(-1, 7168)), (rank, i)
 
     graphs = []
+    copies = comm.copies
+    assert copies is not None
     stream = torch.cuda.Stream(dev)
     for rows in (ROWS, 2 * ROWS):
         own = torch.zeros(rows // world, 7168, device=dev, dtype=torch.bfloat16)
         outs = [own.new_empty(rows, 7168) for _ in range(pulls)]
-        comm.copies.begin(None)
+        copies.begin(None)
         own.normal_(generator=gen)
         gather(own, outs)
         check(own, outs)
         graph = BreakableCUDAGraphCapture()
         with torch.cuda.stream(stream), graph:
-            comm.copies.begin(graph.add_eager)
+            copies.begin(graph.add_eager)
             gather(own, outs)
         graphs.append((graph, own, outs))
     # Replays of two sizes in turn: new rows, the old ones still in the caches.

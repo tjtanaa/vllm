@@ -583,10 +583,11 @@ class SPCollectives:
     ):
         self.group_name, self.rank, self.world, self.dev = group_name, rank, world, dev
         self.max_rows, self.max_width = max_rows, max_width
-        self.bufs = {}
+        self.bufs: dict[str, _Buf] = {}
+        self.copies = None
         if sdma_tp is not None:  # a TP group: the all-gathers' buffer for SdmaCopies
-            self.bufs["x"] = _PlainBuf(max_rows * max_width, dev, sdma_tp)
-        self.copies = self.bufs["x"].copies if sdma_tp is not None else None
+            plain = _PlainBuf(max_rows * max_width, dev, sdma_tp)
+            self.bufs["x"], self.copies = plain, plain.copies
 
     def begin_forward(self):
         """Call at the start of every forward, eager or captured. A graph holds
@@ -903,6 +904,7 @@ class SPCollectives:
         Cr = R // k
         b = self._buf(name, R * self.world * N)
         if engines and N % 512 == 0 and self.copies is not None and self.copies.on:
+            assert isinstance(b, _PlainBuf)
             row, C = 2 * N, Cr * self.world
             blocks = [
                 (
