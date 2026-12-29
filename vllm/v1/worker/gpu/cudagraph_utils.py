@@ -694,7 +694,9 @@ class ModelCudaGraphManager(CudaGraphManager):
         def persistent_like(x: torch.Tensor) -> torch.Tensor:
             return x.new_empty((max(max_tokens, x.shape[0]), *x.shape[1:]))
 
-        def store_capture_output(num_tokens: int, model_output: Any) -> None:
+        def store_capture_output(
+            num_tokens: int, model_output: Any, full: bool = True
+        ) -> None:
             """Copy outputs to persistent buffers, allocating on first use."""
             if self.is_last_pp_rank:
                 # Last PP rank (common case).
@@ -711,7 +713,11 @@ class ModelCudaGraphManager(CudaGraphManager):
                         persistent_like(x) for x in aux_hidden_states
                     ]
                 for i, aux in enumerate(aux_hidden_states):
-                    self.aux_hidden_states[i][:num_tokens] = aux
+                    # Only FULL graphs are replayed from these buffers. The warm-up of
+                    # a PIECEWISE one may return this rank's own rows (Kimi-K3
+                    # sequence-parallel prefill): nothing to keep.
+                    if full or aux.shape[0] == num_tokens:
+                        self.aux_hidden_states[i][:num_tokens] = aux
             else:
                 # Non-last PP rank.
                 assert isinstance(model_output, IntermediateTensors)
@@ -838,7 +844,9 @@ class ModelCudaGraphManager(CudaGraphManager):
                     # model outputs. No need to keep track of the hidden states.
                     return None
 
-                store_capture_output(num_tokens, model_output)
+                store_capture_output(
+                    num_tokens, model_output, full=desc.cg_mode == CUDAGraphMode.FULL
+                )
 
             return forward_fn
 
