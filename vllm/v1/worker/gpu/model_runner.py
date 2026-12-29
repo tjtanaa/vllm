@@ -106,6 +106,7 @@ from vllm.v1.worker.gpu.attn_utils import (
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import set_default_max_concurrency
+from vllm.v1.worker.gpu.cache_release import CacheRelease
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
@@ -273,6 +274,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.cache_config = vllm_config.cache_config
         self.compilation_config = vllm_config.compilation_config
         self.lora_config = vllm_config.lora_config
+        self.cache_release = CacheRelease()
         self.load_config = vllm_config.load_config
         self.parallel_config = vllm_config.parallel_config
         self.scheduler_config = vllm_config.scheduler_config
@@ -1270,6 +1272,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # capture frees the static cuda graph buffer.
             lock_workspace()
             _cap_allocator_headroom()
+            self.cache_release.start()  # again after a hot reload
 
         end_time = time.perf_counter()
         elapsed_time = end_time - start_time
@@ -1893,6 +1896,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
         if not dummy_run:
+            self.cache_release.step(
+                idle=scheduler_output.total_num_scheduled_tokens == 0
+            )
             # Update the request states.
             self.update_pp_decode_requests()
             self.finish_requests(scheduler_output)

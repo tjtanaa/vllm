@@ -1185,6 +1185,7 @@ class Worker(WorkerBase):
             from vllm.v1.worker.gpu.model_runner import check_free_memory_after_warmup
 
             check_free_memory_after_warmup()
+            self.model_runner.cache_release.start()  # type: ignore[attr-defined]
 
         # Freeze the worker heap so the GC won't scan static objects
         # (model weights, KV caches, CUDA graphs) during inference.

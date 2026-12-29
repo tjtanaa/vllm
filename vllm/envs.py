@@ -152,6 +152,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_DSA_MULTISTREAM: bool = False
     VLLM_ROCM_MEM_HEADROOM_GIB: float = 0.0
     VLLM_ROCM_MIN_FREE_GIB: float = 0.0
+    VLLM_TORCH_CACHE_GROWTH_MIB: int = 0
     VLLM_SWA_FINE_GRAINED_PREFIX_HITS: bool = True
     VLLM_SWA_FINE_GRAINED_PREFIX_HITS_LOG: bool = False
     VLLM_PREFILL_CADENCE_NO_ESCAPE: bool = False
@@ -1478,6 +1479,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # non-torch memory (scratch, RCCL, HIP graphs) once torch has grown to its cap.
     # 0: no check.
     "VLLM_ROCM_MIN_FREE_GIB": lambda: float(os.getenv("VLLM_ROCM_MIN_FREE_GIB", "0")),
+    # Between steps, give the free memory that torch keeps back to the device once
+    # torch holds this many MiB more than after the start (or the last graph
+    # capture): at once when no request is left, else at most every 256 steps.
+    # 0: torch keeps it until it reaches its cap.
+    "VLLM_TORCH_CACHE_GROWTH_MIB": lambda: int(
+        os.getenv("VLLM_TORCH_CACHE_GROWTH_MIB", "0")
+    ),
     # Local prefill cadence (--prefill-schedule-interval): keep holding prefill
     # when a release step leaves requests waiting, instead of turning the hold
     # off (capacity escape). With max-num-seqs below the client count the queue
