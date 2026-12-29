@@ -27,6 +27,8 @@ Switches (read at load):
   launch of its own.
 - VLLM_KIMI_AKR_MOE_FRONT_WIDE=0: 193 to 384 rows (split form only) go back to the
   stock runner.
+- VLLM_KIMI_AKR_MOE_FRONT_LOW=0: up to 96 rows run the kernel of split.py again
+  (8 ranks; same bits, 1.5 us a launch slower at 17 to 32 rows).
 - VLLM_KIMI_AKR_EXPERTS_TN512=0: 256 instead of 512 output columns a group in the
   routed experts.
 - VLLM_KIMI_AKR_EXPERTS_SCALES2=off|w13|all (default off): the routed experts read the
@@ -48,6 +50,7 @@ logger = init_logger(__name__)
 
 MAX_M = 192
 WIDE_MAX_M = 384  # the split form
+LOW_TILES = 6  # row tiles (96 rows) up to which split_low.py was measured
 LATENT, HIDDEN, SHARED, EXPERTS = 3584, 7168, 768, 896
 _OFF = ("0", "false", "off", "no", "none")
 
@@ -94,8 +97,10 @@ class Comm:
 
 @functools.cache
 def _split_kernel(tiles: int, xcd_local: bool, world: int, shared_down: bool):
-    from vllm.models.kimi_k3.amd.ops.third_party.moe_front import split
+    from vllm.models.kimi_k3.amd.ops.third_party.moe_front import split, split_low
 
+    if tiles <= LOW_TILES and world == 8 and xcd_local and _on("MOE_FRONT_LOW"):
+        split = split_low
     return split.compile_front(tiles, 4, int(xcd_local), world, sd=int(shared_down))
 
 
