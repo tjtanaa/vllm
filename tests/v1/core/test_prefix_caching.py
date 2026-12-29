@@ -2587,6 +2587,53 @@ def test_prefill_hybrid_model_mamba_align():
     manager.free(req0)
 
 
+@pytest.mark.parametrize("early_kv", [False, True])
+def test_early_kv_takes_no_attention_blocks_of_this_step(monkeypatch, early_kv):
+    """Early KV reads cached rows before the layer that writes this step's rows.
+
+    A state from before at 48 tokens, its attention blocks evicted: request 1
+    recomputes them on its way to 96 tokens and leaves no new state at 48, so the
+    states' own guard lets request 2 hit request 1's blocks in the same step.
+    """
+    monkeypatch.setenv("VLLM_K3_SP_EARLY_KV_MIB", "64" if early_kv else "0")
+    bs = 16
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(bs, 60, ["full", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=bs,
+    )
+
+    def tokens(blocks, tail):
+        return [i for i in range(blocks) for _ in range(bs)] + [tail] * 7
+
+    def admit(req):  # a chunk up to the last whole block, or the rest behind it
+        hit, n, _ = manager.get_computed_blocks(req)
+        end = req.num_tokens // bs * bs
+        end = end if n < end else req.num_tokens
+        return n, manager.allocate_slots(req, end - n, n, hit)
+
+    manager.new_step_starts()
+    req0 = make_request("0", tokens(3, 100), bs, sha256)
+    n, blocks = admit(req0)
+    assert n == 0 and blocks is not None
+    attention = manager.get_block_ids("0")[0][:3]
+    manager.free(req0)
+    manager.evict_blocks(set(attention))
+
+    manager.new_step_starts()
+    n, blocks = admit(make_request("1", tokens(6, 101), bs, sha256))
+    assert n == 0 and blocks is not None
+    req2 = make_request("2", tokens(3, 102), bs, sha256)
+    n, blocks = admit(req2)
+    assert n == 48  # request 1's attention blocks and request 0's state
+    assert (blocks is None) == early_kv
+    if early_kv:
+        manager.new_step_starts()
+        n, blocks = admit(req2)
+        assert n == 48 and blocks is not None
+
+
 def test_hybrid_cache_mamba_align_shared_prefix_detection():
     """Test shared prefix detection heuristic for mamba align cache mode
 

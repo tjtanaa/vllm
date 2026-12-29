@@ -758,6 +758,35 @@ class SingleTypeKVCacheManager(ABC):
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # Kimi-K3's early KV reads a layer's cached rows before that layer runs, so
+        # they must be from an earlier step. Blocks that this step fills, by id.
+        self._no_same_step_hits = envs.VLLM_K3_SP_EARLY_KV_MIB > 0
+        self._blocks_cached_this_step: set[int] = set()
+
+    def new_step_starts(self) -> None:
+        self._blocks_cached_this_step.clear()
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        *args,
+        **kwargs,
+    ) -> int:
+        if self._blocks_cached_this_step and not (
+            self._blocks_cached_this_step.isdisjoint(
+                block.block_id for block in new_computed_blocks
+            )
+        ):
+            # Not in this step, as MambaManager does for its states.
+            return self.block_pool.num_gpu_blocks + 1
+        return super().get_num_blocks_to_allocate(
+            request_id, num_tokens, new_computed_blocks, *args, **kwargs
+        )
+
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -864,12 +893,20 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         *,
         replay_boundaries: Sequence[int],
     ) -> None:
+        first = self.num_cached_block.get(request.request_id, 0)
         super().cache_blocks(
             request,
             num_tokens,
             retention_interval=retention_interval,
             replay_boundaries=replay_boundaries,
         )
+        if self._no_same_step_hits:
+            last = self.num_cached_block.get(request.request_id, 0)
+            self._blocks_cached_this_step.update(
+                block.block_id
+                for block in self.req_to_blocks[request.request_id][first:last]
+                if not block.is_null
+            )
         hash_block_size = self.block_pool.hash_block_size
         if self.block_size == hash_block_size:
             return
@@ -907,6 +944,8 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         block_idx = boundary_tokens // self.block_size
         if block_idx >= len(blocks):
             return
+        tail = blocks[block_idx]
+        is_new = tail.block_hash is None
         self.block_pool.cache_partial_block(
             request=request,
             block=blocks[block_idx],
@@ -914,6 +953,8 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             kv_cache_group_id=self.kv_cache_group_id,
             block_size=self.block_size,
         )
+        if is_new and self._no_same_step_hits:
+            self._blocks_cached_this_step.add(tail.block_id)
 
 
 class RSWAManager(FullAttentionManager):

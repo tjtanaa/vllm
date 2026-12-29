@@ -3,8 +3,10 @@
 """The cached KV of the next sparse layer, fetched beside the KDA layers before it.
 
 A sparse layer of a prefill step all-gathers the KV rows of its requests' whole
-contexts. All rows but this step's new ones are in the cache when the step starts,
-so the GPU's copy engines (SdmaCopies) bring them earlier:
+contexts. All rows but this step's new ones are in the cache when the step starts
+(KV connector loads end before their request is scheduled, and FullAttentionManager
+gives no request the blocks that another one fills in the same step), so the GPU's
+copy engines (SdmaCopies) bring them earlier:
 
   sparse layer d - 1  every rank packs layer d's rows into its staging buffer, in
                       the gather's layout (the new rows are still old there), and
