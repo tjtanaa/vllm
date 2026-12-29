@@ -963,6 +963,33 @@ class Worker(WorkerBase):
             return None
         return connector.get_aligned_num_cpu_blocks()
 
+    def gpu_memory_report(self) -> dict[str, Any]:
+        """GiB of this GPU, for POST /collective_rpc between requests: what torch
+        holds, how much of it is live, and the pieces that a new tensor could use."""
+        gib = 1 << 30
+        torch.accelerator.synchronize()
+        idle: dict[bool, list[int]] = {True: [], False: []}
+        for segment in torch.cuda.memory_snapshot():
+            # Every pool but (0, 0) belongs to graphs.
+            sizes = idle[tuple(segment["segment_pool_id"]) == (0, 0)]
+            for block in segment["blocks"]:
+                if block["state"] == "inactive":
+                    sizes.append(block["size"])
+        free, total = torch.cuda.mem_get_info()
+        reserved = torch.cuda.memory_reserved()
+        cap = torch.cuda.get_per_process_memory_fraction() * total
+        report = dict(
+            reserved=reserved,
+            peak_reserved=torch.cuda.max_memory_reserved(),
+            live=torch.accelerator.memory_allocated(),
+            room=max(0, cap - reserved),
+            largest_free_piece=max(idle[True], default=0),
+            free_pieces=sum(idle[True]),
+            graph_free_pieces=sum(idle[False]),
+            device_free=free,
+        )
+        return {"rank": self.rank} | {k: v / gib for k, v in report.items()}
+
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
         if not self.use_v2_model_runner:
