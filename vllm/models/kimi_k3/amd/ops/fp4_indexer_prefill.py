@@ -283,6 +283,8 @@ def stage_keys(cache, chunk, world, interleave, all_cu=None, buffers=None):
     if all_cu is None:
         all_cu = _local_key_cu(chunk, world, interleave)
     max_local = chunk.max_local_total_seq_lens if world > 1 else chunk.total_seq_lens
+    # AITER's all-gather takes whole 16-byte packs; other sizes go through RCCL.
+    max_local = triton.cdiv(max_local, 4) * 4
     packed = torch.empty((max_local, 68), device=device, dtype=torch.uint8)
     local_width = (
         (chunk.max_seqlen_k + world * interleave - 1)
