@@ -168,7 +168,7 @@ def _pack_valid_rows(
 
 
 def _kvgather_row_counts(
-    md: ROCMAiterMLASparseMetadata, indices: torch.Tensor, row0: int
+    md: "ROCMAiterMLASparseMetadata", indices: torch.Tensor, row0: int
 ) -> torch.Tensor:
     """Position after the last valid entry of each prefill row's top-k list.
 
