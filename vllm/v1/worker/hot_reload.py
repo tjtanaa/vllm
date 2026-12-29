@@ -375,6 +375,11 @@ def _replace(worker: "Worker", patches: list[Patch], revision: int) -> None:
     unlock_workspace()
     _release_cuda_graphs(worker)
     AiterCustomAllreduce.release_graph_buffers()
+    # Give back the cached blocks of the last requests before the re-capture
+    # allocates buffers that it keeps: one of them pins the whole block.
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     _exchange(worker, patches, revision)
 
 
