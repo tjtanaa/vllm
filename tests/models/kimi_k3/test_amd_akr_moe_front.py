@@ -86,8 +86,8 @@ def _halves(whole, layer, x) -> dict:
         ids.append(aux["sorted_expert_ids"][rows // 16])
         weights.append(aux["sorted_weights"][rows])
     sort = moe_sort(torch.cat(ids), torch.cat(weights))
-    # aiter's sort of larger batches marks a padding row as slot 16 of token M, the front
-    # as token M; the experts look at the token only
+    # aiter's sort of larger batches marks a padding row as slot 16 of token M, the
+    # front as token M; the experts look at the token only
     tokens = sort.sorted_token_ids
     pad = (tokens & 0xFFFFFF) == len(x)
     sort.sorted_token_ids = tokens.masked_fill(pad, len(x))
@@ -102,7 +102,7 @@ def _rank_main(rank: int, port: int) -> None:
     dist.init_process_group(
         "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=WORLD
     )
-    torch.cuda.set_device(rank)
+    torch.accelerator.set_device_index(rank)
     dev = torch.device("cuda", rank)
     gen = torch.Generator(device=dev).manual_seed(3)
     layer = _layer(dev, gen)

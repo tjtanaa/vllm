@@ -88,7 +88,7 @@ class Comm:
         ]
         self.rot = [boxes[(rank + d) % world] for d in range(world)]
         self.rot += [0] * (8 - world)
-        torch.cuda.synchronize(device)
+        torch.accelerator.synchronize(device)
         dist.barrier(group=group)
 
 
