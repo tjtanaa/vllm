@@ -265,6 +265,7 @@ if TYPE_CHECKING:
     VLLM_K3_SP_EARLY_INPUT: bool = True
     VLLM_K3_SP_COLS_NEXT_LOAD: bool = True
     VLLM_K3_SP_PACK_FIELDS: bool = True
+    VLLM_K3_SP_SDMA_PULL: int = 0
     VLLM_K3_SP_DRAFT_OWN_ROWS: bool = False
     VLLM_K3_SP_MOE_SORT: bool = True
     VLLM_K3_FUSED_INDEXER_PREP: bool = True
@@ -2068,6 +2069,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With VLLM_K3_SP_PREFILL: sort the experts' rows with vLLM's own three launches
     # (vllm/models/kimi_k3/amd/ops/moe_sort.py) instead of AITER's four. Same bits.
     "VLLM_K3_SP_MOE_SORT": lambda: bool(int(os.getenv("VLLM_K3_SP_MOE_SORT", "1"))),
+    # With VLLM_K3_SP_PREFILL: gathers that the GPU's copy engines do instead of a
+    # kernel. Bit 1: the attention input beside the KDA input projection; bit 2: the
+    # shared experts' input beside the routed experts. Nonzero at start makes the
+    # buffers; 4 alone makes them and gathers by kernels, so that a hot swap can set
+    # the other bits.
+    "VLLM_K3_SP_SDMA_PULL": lambda: int(os.getenv("VLLM_K3_SP_SDMA_PULL", "0")),
     # With VLLM_K3_SP_PREFILL and a DSpark drafter: project the target's auxiliary
     # hidden states on own rows and gather the result, instead of gathering every
     # state. Keeps the drafter's whole context projection (514 MB a GPU).

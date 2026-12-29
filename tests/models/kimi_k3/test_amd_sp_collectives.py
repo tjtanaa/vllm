@@ -9,6 +9,7 @@ TP8 ones (hidden 7168, latent 3584), with fewer valid rows than padded ones.
 """
 
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -270,6 +271,80 @@ def test_replicated_up_reuses_rows() -> None:
     torch.testing.assert_close(
         torch.nn.functional.linear(x, shard), expected, rtol=0, atol=0
     )
+
+
+def _engine_worker(rank: int, world: int, port: int) -> None:
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    torch.cuda.set_device(rank)
+    dev = torch.device("cuda", rank)
+    dist.init_process_group("nccl", rank=rank, world_size=world, device_id=dev)
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+    from vllm.models.kimi_k3.amd.ops.sp_collectives import SPCollectives
+
+    tp = SimpleNamespace(
+        world_size=world,
+        rank_in_group=rank,
+        device_group=dist.group.WORLD,
+        cpu_group=dist.new_group(backend="gloo"),
+    )
+    comm = SPCollectives(
+        dist.group.WORLD.group_name, rank, world, 2 * ROWS, dev, sdma_tp=tp
+    )
+    gen = torch.Generator(device=dev).manual_seed(rank)
+    k, pulls = 2, 3
+
+    def gather(own, outs):
+        """Several gathers in one forward; outs[i] is read again right after."""
+        R = own.shape[0]
+        for i, out in enumerate(outs):
+            comm.ag_stage(own + i, "x")
+            for j in range(k):
+                comm.ag_pull("x", out, j, k, R, engines=j > 0 or i == 1)
+
+    def check(own, outs):
+        R = own.shape[0]
+        for i, out in enumerate(outs):
+            want = torch.empty(world, R, 7168, device=dev, dtype=torch.bfloat16)
+            dist.all_gather_into_tensor(want, own + i)
+            want = want.view(world, k, R // k, 7168).transpose(0, 1)
+            assert torch.equal(out, want.reshape(-1, 7168)), (rank, i)
+
+    graphs = []
+    stream = torch.cuda.Stream(dev)
+    for rows in (ROWS, 2 * ROWS):
+        own = torch.zeros(rows // world, 7168, device=dev, dtype=torch.bfloat16)
+        outs = [own.new_empty(rows, 7168) for _ in range(pulls)]
+        comm.copies.begin(None)
+        own.normal_(generator=gen)
+        gather(own, outs)
+        check(own, outs)
+        graph = BreakableCUDAGraphCapture()
+        with torch.cuda.stream(stream), graph:
+            comm.copies.begin(graph.add_eager)
+            gather(own, outs)
+        graphs.append((graph, own, outs))
+    # Replays of two sizes in turn: new rows, the old ones still in the caches.
+    for step in range(8):
+        graph, own, outs = graphs[step % 2]
+        own.normal_(generator=gen)
+        graph.replay()
+        check(own, outs)
+    # Replays queued ahead of the GPU: the signals of a slot are armed in time.
+    for step in range(40):
+        graphs[step % 2][0].replay()
+    for _, own, outs in graphs:
+        check(own, outs)
+    torch.cuda.synchronize()
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.parametrize("world", [2, 4, 8])
+def test_gather_by_copy_engines(world: int) -> None:
+    if torch.cuda.device_count() < world:
+        pytest.skip(f"needs {world} GPUs")
+    mp.spawn(_engine_worker, args=(world, 29571 + world), nprocs=world)
 
 
 def _aux_worker(rank: int, world: int, port: int) -> None:

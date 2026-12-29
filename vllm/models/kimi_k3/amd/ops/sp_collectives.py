@@ -554,14 +554,39 @@ class _Buf:
         self.rs_fast = self.rs_defer = False
 
 
+class _PlainBuf(_Buf):
+    """A buffer in plain device memory that the peers map by hipIpc, so that the
+    copy engines can read it (SdmaCopies); its barrier is a small symmetric one."""
+
+    def __init__(self, numel, dev, tp):
+        from vllm.models.kimi_k3.amd.ops.sdma_copies import SdmaCopies
+        from vllm.models.kimi_k3.amd.ops.weight_stream import _peer_addresses
+
+        super().__init__(64, torch.bfloat16, dev, tp.device_group.group_name)
+        self._barrier_mem = self.t  # self.h needs it
+        self.t = torch.empty(numel, device=dev, dtype=torch.bfloat16)
+        (self.addresses,) = _peer_addresses([self.t], tp)
+        assert all(a % 32 == 0 for a in self.addresses)
+        self.ptrs = torch.tensor(self.addresses, device=dev, dtype=torch.int64)
+        self.a32 = self.ptrs // 32
+        rank = tp.rank_in_group
+        peers = {r: a for r, a in enumerate(self.addresses) if r != rank}
+        self.copies = SdmaCopies(rank, self.addresses[rank], peers, dev)
+
+
 class SPCollectives:
     """Symmetric buffers are per name, each max_rows * max_width bf16 elements
     (max_rows * world fp32 for allreduce_vec)."""
 
-    def __init__(self, group_name, rank, world, max_rows, dev, max_width=7168):
+    def __init__(
+        self, group_name, rank, world, max_rows, dev, max_width=7168, sdma_tp=None
+    ):
         self.group_name, self.rank, self.world, self.dev = group_name, rank, world, dev
         self.max_rows, self.max_width = max_rows, max_width
         self.bufs = {}
+        if sdma_tp is not None:  # a TP group: the all-gathers' buffer for SdmaCopies
+            self.bufs["x"] = _PlainBuf(max_rows * max_width, dev, sdma_tp)
+        self.copies = self.bufs["x"].copies if sdma_tp is not None else None
 
     def begin_forward(self):
         """Call at the start of every forward, eager or captured. A graph holds
@@ -870,12 +895,24 @@ class SPCollectives:
         self._stage(x_part, b.t[base : base + n * N].view(n, N))
         self._barrier(b)
 
-    def ag_pull(self, name, out, j, k, R):
+    def ag_pull(self, name, out, j, k, R, engines=False):
         """out[j C:(j+1) C] (token order) = every owner's local rows
-        [j Cr, (j+1) Cr) staged by ag_stage. out starts at a 32-byte address."""
+        [j Cr, (j+1) Cr) staged by ag_stage. out starts at a 32-byte address.
+        engines: by the copy engines, for a pull beside a product."""
         N = out.shape[1]
         Cr = R // k
         b = self._buf(name, R * self.world * N)
+        if engines and N % 512 == 0 and self.copies is not None and self.copies.on:
+            row, C = 2 * N, Cr * self.world
+            blocks = [
+                (
+                    b.addresses[o] + (o * R + j * Cr) * row,
+                    out.data_ptr() + (j * C + o * Cr) * row,
+                )
+                for o in range(self.world)
+            ]
+            self.copies.pull(blocks, Cr, N, _PULL_CTAS_PER_RANK * self.world)
+            return
         bc, br = _bc(N), 2 * BR
         assert out.data_ptr() % 32 == 0
         ctas = _PULL_CTAS_PER_RANK * self.world

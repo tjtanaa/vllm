@@ -110,8 +110,15 @@ class _SPState:
         self.max_rows = max_rows
         # Symmetric buffers: "x" for all-gathers, "p" for reduce-scatter slots
         # and the routing all-gather, "v" for the fp32 vector all-reduce.
+        # "x" is plain memory when the copy engines may read it.
+        self.engines = 0  # which gathers they do; set by begin_copies
         self.comm = SPCollectives(
-            tp.device_group.group_name, self.rank, self.world, max_rows, self.dev
+            tp.device_group.group_name,
+            self.rank,
+            self.world,
+            max_rows,
+            self.dev,
+            sdma_tp=tp if envs.VLLM_K3_SP_SDMA_PULL else None,
         )
         self.side = torch.cuda.Stream(priority=-1)
         # Whole weights read from the peers (_weight_stream); None: kept on the GPU.
@@ -124,6 +131,21 @@ class _SPState:
         self.rs_pipelined_defer = (
             os.environ.get("VLLM_K3_SP_RS_PIPELINED_DEFER_SUM", "1") != "0"
         )
+
+    def begin_copies(self) -> None:
+        """Start of a forward: where the host queues its engine copies."""
+        from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+
+        copies = self.comm.copies
+        if copies is None:
+            return
+        self.engines = envs.VLLM_K3_SP_SDMA_PULL
+        cap = BreakableCUDAGraphCapture.current()
+        if cap is not None and cap._capturing:
+            copies.begin(cap.add_eager)
+        else:
+            # A graph of one piece has no host step at replay: kernels then.
+            copies.begin(None, on=not torch.cuda.is_current_stream_capturing())
 
     def on_side(self, fn) -> torch.cuda.Event:
         """Run fn on the side stream after all work issued so far. Tensors it
@@ -223,8 +245,9 @@ class _SPState:
                 finish(j, r, out[r])
         return out
 
-    def ag_async(self, x_own: torch.Tensor, name: str):
-        """All-gather of own rows into token order; one event per chunk."""
+    def ag_async(self, x_own: torch.Tensor, name: str, engines=(False,) * _CHUNKS):
+        """All-gather of own rows into token order; one event per chunk. engines[j]:
+        chunk j comes by the copy engines (begin_copies)."""
         x_own = x_own.contiguous()
         R = x_own.shape[0]
         out = torch.empty(
@@ -232,7 +255,9 @@ class _SPState:
         )
         self.on_side(lambda: self.comm.ag_stage(x_own, name))
         evs = [
-            self.on_side(lambda j=j: self.comm.ag_pull(name, out, j, _CHUNKS, R))
+            self.on_side(
+                lambda j=j: self.comm.ag_pull(name, out, j, _CHUNKS, R, engines[j])
+            )
             for j in range(_CHUNKS)
         ]
         return out, evs
@@ -867,7 +892,9 @@ def _gathered_routed_latent(
         gathered, keep = _ag_packed(sp, fields, L, k)
     # The shared experts' input, gathered beside the routed experts, and then the
     # next layers' streamed weights.
-    x, ev_x = sp.ag_async(y, "x") if gather_x else (None, None)
+    x, ev_x = None, None
+    if gather_x:
+        x, ev_x = sp.ag_async(y, "x", (sp.engines & 2,) * _CHUNKS)
     _pull_ahead(sp)
     if not one:
         parts = _unpack(gathered, L, k)
@@ -1187,7 +1214,11 @@ def _layer(
     shardq = None
     override_in: contextlib.AbstractContextManager
     if in_proj is not None:
-        x_all, evs = sp.ag_async(x, "x") if early is None else (early.x_all, early.evs)
+        # The first product runs beside the pulls of all chunks behind chunk 0.
+        engines = [sp.engines & 1 and j > 0 for j in range(_CHUNKS)]
+        x_all, evs = (
+            sp.ag_async(x, "x", engines) if early is None else (early.x_all, early.evs)
+        )
         override_in = _Override(in_proj, _pipelined_input_proj(in_proj, evs, rows))
     else:
         shardq = sp_shardq.begin(sp, rows, T)
@@ -1335,6 +1366,7 @@ def forward(
     sp = _state
     sp.early = None
     sp.comm.begin_forward()
+    sp.begin_copies()
     if sp.stream is not None:
         sp.stream.begin_step(rows)
     assert rows <= sp.max_rows, (rows, sp.max_rows)
