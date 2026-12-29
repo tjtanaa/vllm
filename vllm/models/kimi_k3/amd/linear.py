@@ -84,6 +84,7 @@ from vllm.models.kimi_k3.amd import (
     akr_switch,
     akr_target,
     expert_placement,
+    kda_entry,
     sequence_parallel,
 )
 from vllm.models.kimi_k3.amd.dsa import KimiK3DSAAttention
@@ -882,6 +883,9 @@ class KimiDecoderLayer(nn.Module):
         # the incoming prefix_delta is a TP partial (the load-time chain; the model
         # loop passes it per step as `prev_partial`, kernels in between)
         self._akr_prev_deferred = False
+        # kda_entry: address of this layer's flag words; 0: AttnRes and in_proj run as
+        # two launches
+        self._kda_entry_flag = 0
         attn_res_block_size = config.attn_res_block_size
         self.use_attn_residuals = attn_res_block_size is not None
         if attn_res_block_size is not None:
@@ -911,11 +915,13 @@ class KimiDecoderLayer(nn.Module):
     def _run_self_attn(
         self,
         positions: torch.Tensor,
-        hidden_states: torch.Tensor | QuantizedActivation,
+        hidden_states: torch.Tensor | QuantizedActivation | None,
+        **kwargs,
     ) -> torch.Tensor:
         return self.self_attn(
             hidden_states=hidden_states,
             positions=positions,
+            **kwargs,
         )
 
     def forward(
@@ -992,7 +998,13 @@ class KimiDecoderLayer(nn.Module):
             block_write_idx=(self.block_write_idx if self.is_block_write_layer else -1),
             quant_key=attention_quant_key,
         )
-        if prev_partial and prefix_delta is not None:
+        attn_kwargs: dict[str, Any] = {}
+        projected = None
+        if self._kda_entry_flag and prev_partial and prefix_delta is not None:
+            projected = kda_entry.run(self, prefix_sum, block_residual, prefix_delta)
+        if projected is not None:
+            hidden_states, attn_kwargs = None, dict(projected_qkvgfab=projected)
+        elif prev_partial and prefix_delta is not None:
             # prefix_delta is the previous layer's TP partial
             hidden_states = _apply_attn_res_partial(
                 *pre_attn_args, partial=prefix_delta, **pre_attn_kwargs
@@ -1005,7 +1017,7 @@ class KimiDecoderLayer(nn.Module):
         if self.is_block_write_layer:
             prefix_sum = None
 
-        hidden_states = self._run_self_attn(positions, hidden_states)
+        hidden_states = self._run_self_attn(positions, hidden_states, **attn_kwargs)
 
         mlp_valid_blocks = self.prev_valid_blocks + (
             1 if self.is_block_write_layer else 0
@@ -1659,6 +1671,7 @@ class KimiLinearForCausalLM(
                 prev = layer._akr_mlp_deferred
         if fused_ar:
             akr_attnres.warm_up(layers[0])
+            kda_entry.setup(layers)
         kda_layer = next(
             (
                 layer.self_attn

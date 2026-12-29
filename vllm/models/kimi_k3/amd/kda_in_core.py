@@ -47,10 +47,10 @@ def _hipcc() -> str:
     return p
 
 
-def load(source: str) -> ctypes.CDLL:
-    """The HIP extension of a source file, built once a node."""
+def load(source: str, *defines: str) -> ctypes.CDLL:
+    """The HIP extension of a source file, built once a node for each set of defines."""
     with open(source, "rb") as f:
-        tag = hashlib.sha256(f.read()).hexdigest()[:16]
+        tag = hashlib.sha256(f.read() + "".join(defines).encode()).hexdigest()[:16]
     d = os.path.join(os.path.expanduser("~"), ".cache", "vllm", "kda_in_core")
     os.makedirs(d, exist_ok=True)
     so = os.path.join(d, f"{tag}.so")
@@ -58,7 +58,7 @@ def load(source: str) -> ctypes.CDLL:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not os.path.exists(so):
             cmd = [_hipcc(), "--offload-arch=gfx950", "-O3", "-fPIC", "-shared"]
-            cmd += ["-x", "hip", source, "-o", so + ".new"]
+            cmd += [*defines, "-x", "hip", source, "-o", so + ".new"]
             subprocess.run(cmd, check=True, capture_output=True, timeout=600)
             os.replace(so + ".new", so)
     return ctypes.CDLL(so)
