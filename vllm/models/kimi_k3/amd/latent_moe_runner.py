@@ -6,7 +6,6 @@ import torch
 
 from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -195,7 +194,8 @@ class ROCmLatentMoERunner(MoERunner):
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
         # The modular kernel is selected after weight loading. Resolve its
-        # compatible prepare adapter once, during warmup before graph capture.
+        # compatible prepare adapter once, at the first forward: in warmup, or in
+        # a request when the amd_kernels chain took every warmup size.
         if self._quantized_routed_input is None:
             self._quantized_routed_input = enable_quantized_routed_input(self)
         transform = self.routed_input_transform
@@ -305,6 +305,8 @@ def enable_quantized_routed_input(runner) -> bool:
     projection = runner.routed_input_transform
     if (
         not isinstance(projection, KimiRoutedInputLinear)
+        # Never set with LoRA. Do not read the current config here: the first call
+        # can come from a request, where no config is set.
         or projection._token_group is None
         # These methods return BF16 activations. Their existing A4 quantization
         # can happen on the local token shard before gathering values/scales.
@@ -315,7 +317,6 @@ def enable_quantized_routed_input(runner) -> bool:
                 (Mxfp4OnlineLinearMethod, Fp8PtpcOnlineLinearMethod),
             )
         )
-        or get_current_vllm_config().lora_config is not None
         or runner.routed_experts.activation != MoEActivation.SITU
         or not rocm_aiter_ops.is_fused_moe_situv2_enabled()
         or rocm_aiter_ops.is_fused_moe_situv2_gate_up_interleaved()
