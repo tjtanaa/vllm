@@ -477,7 +477,8 @@ def _prefill_tokens(request: "Request", num_scheduled: int) -> int:
     when spec decode pads it; a resumed preempted request re-prefills.
     """
     remaining = (
-        request.num_tokens + request.num_output_placeholders
+        request.num_tokens
+        + request.num_output_placeholders
         - request.num_computed_tokens
     )
     return min(num_scheduled, remaining) if remaining > 1 else 0

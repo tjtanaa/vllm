@@ -1534,9 +1534,7 @@ class Scheduler(SchedulerInterface):
                             0, num_computed_tokens - self.prefix_replay_tokens
                         )
                     if self.prefill_hold is not None:
-                        self.prefill_hold.on_lookup(
-                            request, effective_computed_tokens
-                        )
+                        self.prefill_hold.on_lookup(request, effective_computed_tokens)
                     if self._ec_transfer_pending(request, effective_computed_tokens):
                         skip_request(request_queue)
                         continue
