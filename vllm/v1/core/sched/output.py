@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING
 
+from vllm import envs
 from vllm.config.ec_manager_config import EncoderCacheManagerMetadata
 from vllm.multimodal.utils import strip_covered_mm_data
 
@@ -93,7 +94,8 @@ class NewRequestData:
         state = self.__dict__.copy()
         ids, prompt = self.prefill_token_ids, self.prompt_token_ids
         if (
-            type(ids) is list
+            envs.VLLM_PROMPT_IDS_AS_ARRAY
+            and type(ids) is list
             and type(prompt) is list
             and self.pooling_params is None
             and self.prompt_is_token_ids is None

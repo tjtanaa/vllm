@@ -69,6 +69,16 @@ def test_pickle_sends_token_ids_as_array(num_output_tokens: int) -> None:
     assert data.prompt_token_ids is prompt and data.prefill_token_ids is prefill
 
 
+def test_pickle_keeps_lists_when_switched_off(monkeypatch) -> None:
+    monkeypatch.setenv("VLLM_PROMPT_IDS_AS_ARRAY", "0")
+    ids = [1, 2, 3]
+    data = dc_replace(
+        _create_new_requests_data(None), prompt_token_ids=ids, prefill_token_ids=ids
+    )
+    received = pickle.loads(pickle.dumps(data))
+    assert received.prompt_token_ids == received.prefill_token_ids == ids
+
+
 @pytest.mark.parametrize("field", ["mm_features", "pooling_params", "prefill"])
 def test_pickle_keeps_lists_outside_text_generation(field: str) -> None:
     ids = [1, 2, 3]

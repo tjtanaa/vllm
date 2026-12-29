@@ -268,6 +268,7 @@ if TYPE_CHECKING:
     VLLM_K3_SP_SDMA_PULL: int = 0
     VLLM_K3_SP_EARLY_KV_MIB: int = 0
     VLLM_K3_SP_DRAFT_OWN_ROWS: bool = False
+    VLLM_PROMPT_IDS_AS_ARRAY: bool = True
     VLLM_K3_SP_MOE_SORT: bool = True
     VLLM_K3_FUSED_INDEXER_PREP: bool = True
     VLLM_K3_INDEXER_SAMPLED_TOPK: bool = True
@@ -2083,9 +2084,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_K3_SP_EARLY_KV_MIB": lambda: int(os.getenv("VLLM_K3_SP_EARLY_KV_MIB", "0")),
     # With VLLM_K3_SP_PREFILL and a DSpark drafter: project the target's auxiliary
     # hidden states on own rows and gather the result, instead of gathering every
-    # state. Keeps the drafter's whole context projection (514 MB a GPU).
+    # state. Keeps the drafter's whole context projection (514 MB a GPU). 1 at start
+    # keeps it; a hot swap can then set 0.
     "VLLM_K3_SP_DRAFT_OWN_ROWS": lambda: bool(
         int(os.getenv("VLLM_K3_SP_DRAFT_OWN_ROWS", "0"))
+    ),
+    # Send the prompt token ids of a new text request to the workers as an int32
+    # array instead of two Python lists, which cost far more to pickle and to read
+    # in every worker. V2 model runner only.
+    "VLLM_PROMPT_IDS_AS_ARRAY": lambda: bool(
+        int(os.getenv("VLLM_PROMPT_IDS_AS_ARRAY", "1"))
     ),
     # Kimi-K3.1 MXFP4 indexer on ROCm: fold the key LayerNorm and the top-k
     # -1 fill into the key quantize/store launch, and the FP32 head weight

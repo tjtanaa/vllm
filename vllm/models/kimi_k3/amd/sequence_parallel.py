@@ -1437,7 +1437,7 @@ def forward(
     if lin.akr_final.applied(model):  # compute_logits skips the final norm then
         out = model.norm(out, None)
     out = sp.ag(out)[:T]
-    if getattr(model, "_k3_sp_aux_own_rows", False):
+    if getattr(model, "_k3_sp_aux_own_rows", False) and envs.VLLM_K3_SP_DRAFT_OWN_ROWS:
         aux = aux_hidden_states.shards  # the drafter gathers: gather_rows
     else:
         aux = aux_hidden_states.gather()
