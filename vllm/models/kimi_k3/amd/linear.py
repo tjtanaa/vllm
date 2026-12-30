@@ -86,6 +86,7 @@ from vllm.models.kimi_k3.amd import (
     akr_target,
     expert_placement,
     kda_entry,
+    kda_entry_core,
     oproj_exchange,
     sequence_parallel,
 )
@@ -107,6 +108,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime import (
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.backend import max_decode_query_len
 
 logger = init_logger(__name__)
 
@@ -888,6 +890,8 @@ class KimiDecoderLayer(nn.Module):
         # kda_entry: address of this layer's flag words; 0: AttnRes and in_proj run as
         # two launches
         self._kda_entry_flag = 0
+        # the KDA core joins that launch at a few rows (kda_entry_core)
+        self._kda_entry_core = False
         # oproj_exchange: o_proj and the exchange behind it may run as one launch
         self._oproj_exchange = False
         attn_res_block_size = config.attn_res_block_size
@@ -1005,8 +1009,15 @@ class KimiDecoderLayer(nn.Module):
         attn_kwargs: dict[str, Any] = {}
         projected = None
         if self._kda_entry_flag and prev_partial and prefix_delta is not None:
-            projected = kda_entry.run(self, prefix_sum, block_residual, prefix_delta)
-        if projected is not None:
+            entry_args = (self, prefix_sum, block_residual, prefix_delta)
+            core = kda_entry_core.run(*entry_args)
+            if core is not None:
+                attn_kwargs = dict(core_output=core)
+            else:
+                projected = kda_entry.run(*entry_args)
+        if attn_kwargs:
+            hidden_states = None
+        elif projected is not None:
             hidden_states, attn_kwargs = None, dict(projected_qkvgfab=projected)
         elif prev_partial and prefix_delta is not None:
             # prefix_delta is the previous layer's TP partial
@@ -1693,6 +1704,7 @@ class KimiLinearForCausalLM(
         if fused_ar:
             akr_attnres.warm_up(layers[0])
             kda_entry.setup(layers)
+            kda_entry_core.setup(layers, max_decode_query_len(self.vllm_config))
             oproj_exchange.setup(layers)
         kda_layer = next(
             (

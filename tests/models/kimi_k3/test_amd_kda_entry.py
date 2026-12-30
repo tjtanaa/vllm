@@ -22,6 +22,7 @@ def _layer(make, blocks=2, write_idx=None):
     norm = lambda: SimpleNamespace(weight=make(H), variance_epsilon=EPS)  # noqa: E731
     return SimpleNamespace(
         _kda_entry_flag=4096,
+        _kda_entry_core=False,
         self_attention_res_proj=SimpleNamespace(weight=make(1, H)),
         self_attention_res_norm=norm(),
         input_layernorm=norm(),

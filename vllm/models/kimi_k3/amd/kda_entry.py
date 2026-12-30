@@ -18,6 +18,7 @@ can turn it off and on again by replacing `on`.
 import ctypes
 import logging
 import os
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -148,13 +149,11 @@ def _warm_up(layer) -> None:
     torch.accelerator.synchronize()
 
 
-def run(layer, prefix, bank, partial) -> torch.Tensor | None:
-    """The in_proj output [rows, 6288] of a KDA decoder layer. `prefix` += all-reduce of
-    `partial`, in place, and the bank row of a block-write layer is written. None:
-    nothing was launched."""
+def arguments(layer, prefix, bank, partial, work, out) -> tuple[_Entry, Any] | None:
+    """The arguments of the launch for this call and the buffer of the normed rows, which
+    has to live until the launch is queued. `work`: partial sums and counters. None: the
+    call does not fit."""
     rows = partial.shape[0]
-    if not layer._kda_entry_flag or not 0 < rows <= MAX_ROWS or not on():
-        return None
     proj, norm = layer.self_attention_res_proj, layer.self_attention_res_norm
     out_norm, blocks = layer.input_layernorm, layer.prev_valid_blocks
     write_idx = layer.block_write_idx if layer.is_block_write_layer else -1
@@ -169,10 +168,8 @@ def run(layer, prefix, bank, partial) -> torch.Tensor | None:
         block_write_idx=write_idx,
     ):
         return None
-    assert _lib is not None and _work is not None
     comm = akr_runtime.attnres_comm
     hidden = torch.empty_like(partial)
-    out = torch.empty((rows, N), dtype=partial.dtype, device=partial.device)
     entry = _Entry(
         _Exchange(
             partial.data_ptr(),
@@ -195,15 +192,31 @@ def run(layer, prefix, bank, partial) -> torch.Tensor | None:
         ),
         hidden.data_ptr(),
         layer.self_attn.in_proj_qkvgfab.weight.data_ptr(),
-        _work[0].data_ptr(),
-        _work[1].data_ptr(),
+        work[0].data_ptr(),
+        work[1].data_ptr(),
         layer._kda_entry_flag,
-        out.data_ptr(),
+        out.data_ptr() if out is not None else None,
         rows,
         blocks,
-        out.stride(0),
+        out.stride(0) if out is not None else 0,
         SHARE_WAIT,
     )
+    return entry, hidden
+
+
+def run(layer, prefix, bank, partial) -> torch.Tensor | None:
+    """The in_proj output [rows, 6288] of a KDA decoder layer. `prefix` += all-reduce of
+    `partial`, in place, and the bank row of a block-write layer is written. None:
+    nothing was launched."""
+    rows = partial.shape[0]
+    if not layer._kda_entry_flag or not 0 < rows <= MAX_ROWS or not on():
+        return None
+    assert _lib is not None and _work is not None
+    out = torch.empty((rows, N), dtype=partial.dtype, device=partial.device)
+    made = arguments(layer, prefix, bank, partial, _work, out)
+    if made is None:
+        return None
+    entry, _hidden = made
     stream = torch.cuda.current_stream().cuda_stream
     err = _lib.kda_entry(ctypes.byref(entry), stream)
     if err:

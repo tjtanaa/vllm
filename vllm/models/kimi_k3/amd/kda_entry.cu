@@ -307,6 +307,7 @@ constexpr int A0 = P + AHEAD < ST ? P + AHEAD : ST, WC = (A0 - P) * 4;  // only 
 }
 // eps, oeps: of the AttnRes score norm and of the output norm. Returns a HIP error, -1: rows, -2: bank depth
 struct Entry { AxA ar; void* X; const void* w; void* part; int *ctr, *flag; void* out; int m, nb, os, lim; };
+#ifndef KDA_ENTRY_PARTS  // kda_entry_core.cu takes the pieces above, not this launch
 template <int NB> static void go(const Entry& a, hipStream_t s) {
   const int n = NT * KS + (a.m + 7) / 8 * 8;
 #define G(MU, SR) ipe<MU, SR, NB><<<n, 512, 0, s>>>(a.ar, (const char*)a.X, (const char*)a.w, (u4*)a.part, a.ctr, a.flag, (unsigned short*)a.out, a.m, a.os, KK, a.lim)
@@ -329,3 +330,4 @@ extern "C" int kda_entry(const Entry* a, hipStream_t s) {
   }
   return (int)hipGetLastError();
 }
+#endif

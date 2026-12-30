@@ -463,9 +463,13 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor | QuantizedActivation | None,
         positions: torch.Tensor,
         projected_qkvgfab: torch.Tensor | None = None,
+        core_output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """`projected_qkvgfab`: the in_proj output, when the launch that made the
-        hidden states already ran that product (kda_entry)."""
+        hidden states already ran that product (kda_entry). `core_output`: the input of
+        o_proj, when it ran the whole core too (kda_entry_core)."""
+        if core_output is not None:
+            return self.o_proj(core_output.flatten(1))[0]
         if projected_qkvgfab is None and self._kda_in_core:
             joined = kda_in_core.step(self, hidden_states)
             if joined is not None:

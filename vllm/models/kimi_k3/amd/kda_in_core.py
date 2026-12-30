@@ -76,12 +76,11 @@ def build(source: str = SOURCE) -> bool:
     return _lib is not None
 
 
-def setup(layer) -> bool:
-    """Whether the layer can run the kernel (static properties); builds it."""
+def fits(layer) -> bool:
+    """Whether the KDA core of the in-tree launches takes this layer's parameters."""
     w = layer.in_proj_qkvgfab.weight
     return (
-        os.environ.get("VLLM_KIMI_AKR_KDA_INPROJ_CORE", "1") != "0"
-        and bool(layer._akr_decode)
+        bool(layer._akr_decode)
         and tuple(w.shape) == (N, K)
         and w.dtype == torch.bfloat16
         and w.is_contiguous()
@@ -90,7 +89,38 @@ def setup(layer) -> bool:
             t.dtype == torch.bfloat16 and t.is_contiguous()
             for t in (layer.f_b_proj.weight, layer.o_norm.weight)
         )
-        and build()
+    )
+
+
+def setup(layer) -> bool:
+    """Whether the layer can run the kernel (static properties); builds it."""
+    on = os.environ.get("VLLM_KIMI_AKR_KDA_INPROJ_CORE", "1") != "0"
+    return on and fits(layer) and build()
+
+
+def core_args(layer, m, conv_state, state, accepted, out) -> Core:
+    """The arguments of the KDA core for the spec-verify requests of `m`."""
+    idx = m.spec_state_indices_tensor
+    p = lambda t: t.data_ptr()  # noqa: E731
+    return Core(
+        p(layer.f_b_proj.weight),
+        p(layer.A_log),
+        p(layer.dt_bias),
+        p(layer.decode_conv1d_weight),
+        p(conv_state),
+        p(state),
+        p(idx),
+        p(accepted),
+        p(layer.o_norm.weight),
+        p(out),
+        conv_state.stride(0) * 2,
+        state.stride(0) * 4,
+        conv_state.stride(2),
+        idx.stride(0),
+        out.stride(0),
+        m.num_spec_decodes,
+        float(layer.gate_lower_bound) * 1.4426950408889634,
+        float(layer.o_norm.eps),
     )
 
 
@@ -120,28 +150,8 @@ def run(layer, x, m, conv_state, state, accepted, out) -> bool:
             torch.zeros(256 * 1088, dtype=torch.int32, device=x.device),
         )
     part, ctr = _work[x.device]
-    n = m.num_spec_decodes
+    c = core_args(layer, m, conv_state, state, accepted, out)
     p = lambda t: t.data_ptr()  # noqa: E731
-    c = Core(
-        p(layer.f_b_proj.weight),
-        p(layer.A_log),
-        p(layer.dt_bias),
-        p(layer.decode_conv1d_weight),
-        p(conv_state),
-        p(state),
-        p(idx),
-        p(accepted),
-        p(layer.o_norm.weight),
-        p(out),
-        conv_state.stride(0) * 2,
-        state.stride(0) * 4,
-        conv_state.stride(2),
-        idx.stride(0),
-        out.stride(0),
-        n,
-        float(layer.gate_lower_bound) * 1.4426950408889634,
-        float(layer.o_norm.eps),
-    )
     v = ctypes.c_void_p
     assert _lib is not None
     r = _lib.kda_in_core(
@@ -158,11 +168,9 @@ def run(layer, x, m, conv_state, state, accepted, out) -> bool:
     return True
 
 
-def step(layer, x):
-    """The input of o_proj, [rows, 12, 128], when this step ran as one launch, else
-    None: nothing was launched and the caller goes on as before."""
-    if not isinstance(x, torch.Tensor) or x.dim() != 2 or not LO <= x.shape[0] <= HI:
-        return None
+def spec_metadata(layer) -> Any:
+    """The step's GDNAttentionMetadata when it has spec-verify requests and may be read
+    outside `KimiK3DeltaAttention._forward`, else None."""
     from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
     from vllm.config import CUDAGraphMode
     from vllm.forward_context import get_forward_context
@@ -179,6 +187,17 @@ def step(layer, x):
     metadata = ctx.attn_metadata
     m: Any = metadata.get(layer.prefix) if isinstance(metadata, dict) else None
     if m is None or m.spec_sequence_masks is None or is_conv_state_dim_first():
+        return None
+    return m
+
+
+def step(layer, x):
+    """The input of o_proj, [rows, 12, 128], when this step ran as one launch, else
+    None: nothing was launched and the caller goes on as before."""
+    if not isinstance(x, torch.Tensor) or x.dim() != 2 or not LO <= x.shape[0] <= HI:
+        return None
+    m = spec_metadata(layer)
+    if m is None:
         return None
     conv, state = layer.kv_cache
     out = torch.empty((x.shape[0], 12, 128), dtype=x.dtype, device=x.device)
