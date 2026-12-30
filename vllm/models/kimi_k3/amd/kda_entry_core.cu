@@ -6,17 +6,17 @@
 // for Q rows a request). Host side: kda_entry_core.py. Q rows a request, one
 // state slot a token, at most 16 rows.
 //
-// A core unit = one request x one head, or half of the head's state rows with 1
-// or 2 requests. It has a workgroup from the start (a row group becomes one
-// when its row is out): state, weights and history are loaded before the
-// product is there, and it adds the partial sums of its columns itself, so the
-// product's groups leave as soon as their sums are stored. Placement by id: row
-// groups, core units, product groups. The product waits for the row groups only
-// and a core unit for the product and its other half only, so the launch goes
-// through as long as one compute unit is left beside the first two (at most
-// 56). ctr (int32 words, zeroed once): 0 parity of the launch, 32 core units
-// that are done, SUMS + .. see `core`. part: two sets of sums, all bits set at
-// the start = empty.
+// A core unit = one request x one head; with 2 requests half of the head's
+// state rows, with 1 request a quarter (SPL1 4) or half of them. It has a
+// workgroup from the start (a row group becomes one when its row is out):
+// state, weights and history are loaded before the product is there, and it
+// adds the partial sums of its columns itself, so the product's groups leave as
+// soon as their sums are stored. Placement by id: row groups, core units,
+// product groups. The product waits for the row groups only and a core unit for
+// the product and its other half only, so the launch goes through as long as
+// one compute unit is left beside the first two (at most 56). ctr (int32 words,
+// zeroed once): 0 parity of the launch, 32 core units that are done, SUMS + ..
+// see `core`. part: two sets of sums, all bits set at the start = empty.
 #define KDA_ENTRY_PARTS
 #include "kda_entry.cu"
 #ifndef Q
@@ -72,14 +72,14 @@ constexpr int
                 // items: lines of 4 columns, 5 x 32 a row, then beta
 #ifdef TS       // tests: 100 MHz stamps, 8 a workgroup, behind the counters
   #define STAMP(id, k) \
-    if (tx == 0) ((unsigned long long*)(ctr + 4096))[(id) * 8 + (k)] = now();
+    if (tx == 0) ((unsigned long long*)(ctr + 8192))[(id) * 8 + (k)] = now();
 #else
   #define STAMP(id, k)
 #endif
 struct CoreMem {
   u4 px[(3 + Q) * 5 * 16];
   f4 cw[3 * 4 * 32], sets[Q * 5 * 32];
-  float sc[2 * Q], pt[Q * 8], ob[Q * 128];
+  float sc[2 * Q], pt[Q * 8], ob[Q * 128], p4[Q * 16 + 4];
 };
 static_assert(sizeof(CoreMem) <= 81920);
 // SP: a unit has 64 of the head's 128 state rows, the other half is another
@@ -87,18 +87,49 @@ static_assert(sizeof(CoreMem) <= 81920);
 constexpr int PALL =
     NT * KS * PWE;  // words of one set of partial sums: two sets take turns,
                     // the product of a launch empties the other one
+#ifndef OUTFIRST
+  #define OUTFIRST 0
+#endif
+#ifndef SPL1
+  #define SPL1 4  // workgroups a head with one request
+#endif
+#ifndef ACTM
+  #define ACTM \
+    0  // the token waves of a quarter: 1 = the even ones, 0 = the first four
+       // (0.4 us faster, measured)
+#endif
+typedef __attribute__((ext_vector_type(2))) float f2;
+D f2 fm2(f2 a, f2 b, f2 c) { return __builtin_elementwise_fma(a, b, c); }
+D u4 ldl(const void* p) {
+  u4 r;
+  asm volatile("ds_read_b128 %0, %1"
+               : "=v"(r)
+               : "v"((unsigned)(unsigned long long)(__attribute__((
+                   address_space(3))) const char*)p)
+               : "memory");
+  return r;
+}
+constexpr int XSUM =
+    5120;  // SPL 4: two sets of [12 heads][4 parts][8 tokens][4 waves] sums,
+           // every launch empties the other set
+#ifndef WORDS
+  #define WORDS 8192  // of `ctr`, as the host allocates it
+#endif
+static_assert(XSUM + 2 * 12 * 4 * 8 * 4 <= WORDS);
 constexpr int SUMS =
     2048;  // word + (request * 12 + head) * 32 + half * 16 + token: bits of the
            // sum + 1, 0 = not there yet. A wave's loads and stores leave in
            // order, so the sums stand behind its state rows
-template <bool SP>
+template <int SPL>
 D void core(const Core& A, const u4* part, int* ctr, CoreMem& M, int n, int hv,
             int half, int tx, int units) {
-  constexpr int NR = SP ? 1 : 2;  // state rows a lane
+  constexpr bool SP = SPL > 1;
+  constexpr int NR = SP ? 1 : 2, NW_ = SPL == 4 ? 4 : 8;  // state rows a lane
   const int lane = tx & 63, w = uni(tx >> 6), s = lane & 7, l16 = lane & 15,
-            qd = lane >> 4,
-            v0 = (SP ? half * 64 : 0) + (w * 8 + (lane >> 3)) * NR, n0 = n * Q;
-  const int me_ = (n * 12 + hv) * (SP ? 2 : 1) + half;
+            qd = lane >> 4, wa = SPL == 4 && ACTM ? w >> 1 : w,
+            v0 = half * (128 / SPL) + (wa * 8 + (lane >> 3)) * NR, n0 = n * Q;
+  const bool act = SPL < 4 || (ACTM ? !(w & 1) : w < 4);
+  const int me_ = (n * 12 + hv) * SPL + half;
   STAMP(me_, 0)
   // ---- before the product is there: state (NR rows x 16 columns a lane), f_b,
   // conv and norm weights, history rows
@@ -116,7 +147,8 @@ D void core(const Core& A, const u4* part, int* ctr, CoreMem& M, int n, int hv,
 #pragma unroll
     for (int i = 0; i < NR; i++)
 #pragma unroll
-      for (int k = 0; k < 4; k++) S[i][k] = src[(v0 + i) * 32 + s + 8 * k];
+      for (int k = 0; k < 4; k++)
+        if (act) S[i][k] = src[(v0 + i) * 32 + s + 8 * k];
   }
   f4 cwl = {0, 0, 0, 0};
   if (tx < 384)
@@ -250,52 +282,174 @@ D void core(const Core& A, const u4* part, int* ctr, CoreMem& M, int n, int hv,
   __syncthreads();
   // ---- tokens
   STAMP(me_, 4)
+  f4 H_[OUTFIRST ? Q : 1][NR][4];
+  if constexpr (SPL == 4) {
+    if (act) {
+      f2 R[8];
+      float vv_[Q], qk_[Q], bt_[Q];
+      u4 zz[12];
 #pragma unroll
-  for (int t = 0; t < Q; t++) {
-    const f4* z = M.sets + t * 160;
-    float qkn = M.sc[2 * t], bt = M.sc[2 * t + 1];
-    f4 dd[NR][4], sk4[NR], sq4[NR], km[4];
+      for (int k = 0; k < 4; k++)
+        R[2 * k] = S[0][k].xy, R[2 * k + 1] = S[0][k].zw;
 #pragma unroll
-    for (int k = 0; k < 4; k++) {
-      f4 am = z[96 + s + 8 * k], qm = z[s + 8 * k];
-      km[k] = z[32 + s + 8 * k];
+      for (int t = 0; t < Q; t++) {
+        const float* y = lds + (t * 5 + 2) * 128 + v0;
+        vv_[t] = y[0];
+        qk_[t] = M.sc[2 * t];
+        bt_[t] = M.sc[2 * t + 1];
+      }
+      auto ask = [&](int t) {
+        const f4* z = M.sets + t * 160 + s;
 #pragma unroll
-      for (int i = 0; i < NR; i++) {
-        dd[i][k] = S[i][k] * am;
-        f4 d = dd[i][k];
-        if (k == 0) {
-          sk4[i] = d * km[0];
-          sq4[i] = d * qm;
-        } else {
-          sk4[i] = fma4(d, km[k], sk4[i]);
-          sq4[i] = fma4(d, qm, sq4[i]);
+        for (int k = 0; k < 4; k++)
+          zz[k] = ldl(z + 96 + 8 * k), zz[4 + k] = ldl(z + 32 + 8 * k),
+          zz[8 + k] = ldl(z + 8 * k);
+      };
+      ask(0);
+#pragma unroll
+      for (int t = 0; t < Q; t++) {  // the vectors of the next token are asked
+                                     // for before this token's reductions
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        f4 cu[12];
+#pragma unroll
+        for (int k = 0; k < 12; k++) {
+          ax::keep(zz[k]);
+          cu[k] = (f4)zz[k];
+        }
+        f2 dd[8], km[8], sk[2], sq[2];
+        f4* dst = (f4*)(const_cast<char*>(A.state) +
+                        (long)slots[t] * A.st_slot + (long)hv * 65536);
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+          f4 am = cu[k], qm = cu[8 + k], kk = cu[4 + k];
+          km[2 * k] = kk.xy;
+          km[2 * k + 1] = kk.zw;
+          dd[2 * k] = R[2 * k] * am.xy;
+          dd[2 * k + 1] = R[2 * k + 1] * am.zw;
+          if (k == 0) {
+            sk[0] = dd[0] * km[0];
+            sk[1] = dd[1] * km[1];
+            sq[0] = dd[0] * qm.xy;
+            sq[1] = dd[1] * qm.zw;
+          } else {
+            sk[0] = fm2(dd[2 * k], km[2 * k], sk[0]);
+            sk[1] = fm2(dd[2 * k + 1], km[2 * k + 1], sk[1]);
+            sq[0] = fm2(dd[2 * k], qm.xy, sq[0]);
+            sq[1] = fm2(dd[2 * k + 1], qm.zw, sq[1]);
+          }
+        }
+#pragma unroll
+        for (int k = 0; k < 2; k++) asm volatile("" : "+v"(sk[k]), "+v"(sq[k]));
+        if (t + 1 < Q) ask(t + 1);
+        const float qkn = qk_[t], bt = bt_[t], vv = vv_[t];
+        float a = (sk[0].x + sk[0].y) + (sk[1].x + sk[1].y),
+              b = (sq[0].x + sq[0].y) + (sq[1].x + sq[1].y);
+        a = sum8(a);
+        b = sum8(b);
+        const float er = (vv - a) * bt, o = b + er * qkn;
+        const f2 e2 = {er, er};
+#pragma unroll
+        for (int k = 0; k < 8; k++) R[k] = fm2(e2, km[k], dd[k]);
+        if (s == 0) M.ob[t * 128 + v0] = o;
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+          f4 v4 = {R[2 * k].x, R[2 * k].y, R[2 * k + 1].x, R[2 * k + 1].y};
+          if (OUTFIRST)
+            H_[OUTFIRST ? t : 0][0][k] = v4;
+          else if (slots[t] > 0)
+            __builtin_nontemporal_store(v4, dst + v0 * 32 + s + 8 * k);
         }
       }
     }
-    float ss = 0.f;
-    f4* dst = (f4*)(const_cast<char*>(A.state) + (long)slots[t] * A.st_slot +
-                    (long)hv * 65536);
+  } else {
 #pragma unroll
-    for (int i = 0; i < NR; i++) {
-      float sk = sum8((sk4[i].x + sk4[i].y) + (sk4[i].z + sk4[i].w)),
-            sq = sum8((sq4[i].x + sq4[i].y) + (sq4[i].z + sq4[i].w));
-      float er = (lds[(t * 5 + 2) * 128 + v0 + i] - sk) * bt, o = sq + er * qkn;
-      ss = ss + o * o;
-      const f4 e4 = {er, er, er, er};
+    for (int t = 0; t < Q; t++) {
+      const f4* z = M.sets + t * 160;
+      float qkn = M.sc[2 * t], bt = M.sc[2 * t + 1];
+      f4 dd[NR][4], sk4[NR], sq4[NR], km[4];
 #pragma unroll
       for (int k = 0; k < 4; k++) {
-        S[i][k] = fma4(e4, km[k], dd[i][k]);
-        if (slots[t] > 0)
-          __builtin_nontemporal_store(S[i][k], dst + (v0 + i) * 32 + s + 8 * k);
+        f4 am = z[96 + s + 8 * k], qm = z[s + 8 * k];
+        km[k] = z[32 + s + 8 * k];
+#pragma unroll
+        for (int i = 0; i < NR; i++) {
+          dd[i][k] = S[i][k] * am;
+          f4 d = dd[i][k];
+          if (k == 0) {
+            sk4[i] = d * km[0];
+            sq4[i] = d * qm;
+          } else {
+            sk4[i] = fma4(d, km[k], sk4[i]);
+            sq4[i] = fma4(d, qm, sq4[i]);
+          }
+        }
       }
-      if (s == 0) M.ob[t * 128 + v0 + i] = o;
+      float ss = 0.f;
+      f4* dst = (f4*)(const_cast<char*>(A.state) + (long)slots[t] * A.st_slot +
+                      (long)hv * 65536);
+#pragma unroll
+      for (int i = 0; i < NR; i++) {
+        float sk = sum8((sk4[i].x + sk4[i].y) + (sk4[i].z + sk4[i].w)),
+              sq = sum8((sq4[i].x + sq4[i].y) + (sq4[i].z + sq4[i].w));
+        float er = (lds[(t * 5 + 2) * 128 + v0 + i] - sk) * bt,
+              o = sq + er * qkn;
+        ss = ss + o * o;
+        const f4 e4 = {er, er, er, er};
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+          S[i][k] = fma4(e4, km[k], dd[i][k]);
+          if (OUTFIRST)
+            H_[OUTFIRST ? t : 0][i][k] = S[i][k];
+          else if (slots[t] > 0)
+            __builtin_nontemporal_store(S[i][k],
+                                        dst + (v0 + i) * 32 + s + 8 * k);
+        }
+        if (s == 0) M.ob[t * 128 + v0 + i] = o;
+      }
+      float tot = wsum(ss * 0.125f);
+      if (lane == 0) M.pt[t * 8 + w] = tot;
     }
-    float tot = wsum(ss * 0.125f);
-    if (lane == 0) M.pt[t * 8 + w] = tot;
   }
   STAMP(me_, 5)
   __syncthreads();
-  if constexpr (SP) {
+  // the set of quarter sums of the next launch: emptied here too, or a launch
+  // with one request takes the sums of the last such launch for its own
+  if (SPL < 4 && n == 0 && half == 0 && tx < 128)
+    __hip_atomic_store(ctr + XSUM + (1 - par) * 1536 + hv * 128 + tx, 0, AG);
+  if constexpr (SPL == 4) {
+    int *x0 = ctr + XSUM + par * 1536 + hv * 128,
+        *x1 = ctr + XSUM + (1 - par) * 1536 + hv * 128;
+    // the sum over 8 state rows: the tree of wsum() with its 8 equal lanes a
+    // row and the factor 1/8 taken out, both exact
+    if (tx < 4 * Q) {
+      const float* p = M.ob + (tx >> 2) * 128 + half * 32 + (tx & 3) * 8;
+      auto q2 = [&](int i) { return p[i] * p[i]; };
+      const float v_ = ((q2(0) + q2(1)) + (q2(2) + q2(3))) +
+                       ((q2(4) + q2(5)) + (q2(6) + q2(7)));
+      const int e = __builtin_bit_cast(int, v_) + 1;
+      __hip_atomic_store(x0 + half * 32 + tx, e ? e : 1, AG);
+    }
+    if (tx >= 256 && tx < 256 + 128 && ((tx >> 2) & 7) < Q) {
+      const int p = (tx >> 5) & 3, j = tx & 31, t = j >> 2;
+      int r_ = 0;
+      while (!(r_ = __hip_atomic_load(x0 + p * 32 + j, AG)));
+      M.p4[t * 16 + p * 4 + (j & 3)] = __builtin_bit_cast(float, r_ - 1);
+    }
+    __syncthreads();
+    if (tx < 16 * Q) {
+      const int t = tx >> 4, y = half * 32 + (tx & 15) * 2;
+      const float* p = M.p4 + t * 16;
+      float a = p[0], b = p[8];
+#pragma unroll
+      for (int k = 1; k < 8; k++) a += p[k], b += p[8 + k];
+      const float r = __builtin_amdgcn_rsqf((a + b) * (1.0f / 128) + A.eps),
+                  *g = lds + (t * 5 + 4) * 128 + y, *o = M.ob + t * 128 + y;
+      *(unsigned*)(A.out + (long)(n0 + t) * A.out_stride + hv * 128 + y) =
+          bf(o[0] * r * g[0]) | bf(o[1] * r * g[1]) << 16;
+    }
+    if (tx >= 384 && tx < 384 + 32)
+      __hip_atomic_store(x1 + half * 32 + tx - 384, 0, AG);
+  } else if constexpr (SP) {
     int* xw = ctr + SUMS + (n * 12 + hv) * 32 + half * 16;
     const int* xr = ctr + SUMS + (n * 12 + hv) * 32 + (1 - half) * 16;
     if (tx < Q) {
@@ -317,6 +471,40 @@ D void core(const Core& A, const u4* part, int* ctr, CoreMem& M, int n, int hv,
   // ---- new conv rows: 0, 1 from history rows 1, 2; 2 + j from token j. They
   // replace the rows that the other half reads at its start, so they wait for
   // its sums above
+  if constexpr (SPL < 4)
+#pragma unroll
+    for (int t = 0; t < Q; t++) {
+      float ts = M.pt[t * 8];
+      if (SP) ts += M.sc[t];  // sc: the sums of the other half
+#pragma unroll
+      for (int k = 1; k < (SP ? 1 : 8); k++) ts += M.pt[t * 8 + k];
+      float r = __builtin_amdgcn_rsqf(ts * (1.0f / 128) + A.eps);
+      int b = (t * 5 + 4) * 128 + v0;
+      unsigned o0 = bf(M.ob[t * 128 + v0] * r * lds[b]),
+               o1 = SP ? 0 : bf(M.ob[t * 128 + v0 + 1] * r * lds[b + 1]);
+      unsigned short* to =
+          A.out + (long)(n0 + t) * A.out_stride + hv * 128 + v0;
+      if (s == 0) {
+        if (SP)
+          *to = o0;
+        else
+          *(unsigned*)to = o0 | o1 << 16;
+      }
+    }
+  STAMP(me_, 6)
+  if (OUTFIRST && act)
+#pragma unroll
+    for (int t = 0; t < Q; t++) {
+      f4* dst = (f4*)(const_cast<char*>(A.state) + (long)slots[t] * A.st_slot +
+                      (long)hv * 65536);
+#pragma unroll
+      for (int i = 0; i < NR; i++)
+#pragma unroll
+        for (int k = 0; k < 4; k++)
+          if (slots[t] > 0)
+            __builtin_nontemporal_store(H_[OUTFIRST ? t : 0][i][k],
+                                        dst + (v0 + i) * 32 + s + 8 * k);
+    }
   const bool real =
       slots[0] > 0 &&
       half ==
@@ -331,48 +519,34 @@ D void core(const Core& A, const u4* part, int* ctr, CoreMem& M, int n, int hv,
     *(u4*)(csr + ((long)(2 + jx) * A.cs_pos + sx * LPJ + hv * 128) * 2 +
            c16h * 16) = M.px[((jx + 3) * 5 + sx) * 16 + c16h];
   }
-#pragma unroll
-  for (int t = 0; t < Q; t++) {
-    float ts = M.pt[t * 8];
-    if (SP) ts += M.sc[t];  // sc: the sums of the other half
-#pragma unroll
-    for (int k = 1; k < (SP ? 1 : 8); k++) ts += M.pt[t * 8 + k];
-    float r = __builtin_amdgcn_rsqf(ts * (1.0f / 128) + A.eps);
-    int b = (t * 5 + 4) * 128 + v0;
-    unsigned o0 = bf(M.ob[t * 128 + v0] * r * lds[b]),
-             o1 = SP ? 0 : bf(M.ob[t * 128 + v0 + 1] * r * lds[b + 1]);
-    unsigned short* to = A.out + (long)(n0 + t) * A.out_stride + hv * 128 + v0;
-    if (s == 0) {
-      if (SP)
-        *to = o0;
-      else
-        *(unsigned*)to = o0 | o1 << 16;
-    }
-  }
   __syncthreads();
   if (tx == 0 && __hip_atomic_fetch_add(ctr + 32, 1, AG) == units - 1) {
     __hip_atomic_store(ctr + 32, 0, AG);
     __hip_atomic_store(ctr, par + 1, AG);
   }  // every unit has its sums, so every group has read the parity
 #ifdef TS
-  STAMP(me_, 6) asm volatile("s_waitcnt vmcnt(0)" :: : "memory");
+  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
   STAMP(me_, 7)
 #endif
 }
 // kda_entry.cu's `ipe` for one block of 16 rows, up to the store of the partial
 // sums; the names are the ones its macros use
-template <int NB, bool SP>
+template <int NB, int SPL>
 __global__ __launch_bounds__(512, 1) void ipc(AxA ar,
                                               const char* __restrict__ X,
                                               const char* __restrict__ W,
                                               u4* part, int* ctr, int* flag,
                                               int m, int xp, Core A) {
+  constexpr bool SP = SPL > 1;
   constexpr int MU = 1, SR = 10, PM = PMAX(MU), SL = ST - SR, XW = MU * 128,
                 WW = NC * 128;
   __shared__ u4 L[ST * XW + SL * WW + 4];
   static_assert(sizeof(L) <= 163840 && sizeof(L) > 81920);
-  const int G0 = (m + 7) / 8 * 8, units = A.nseq * (SP ? 24 : 12),
-            G1 = SP ? (A.nseq == 1 ? 32 : 48) : G0 + (units + 7) / 8 * 8;
+  const int G0 = (m + 7) / 8 * 8, units = A.nseq * 12 * SPL,
+            G1 = SP ? (SPL == 4      ? 48
+                       : A.nseq == 1 ? 32
+                                     : 48)
+                    : G0 + (units + 7) / 8 * 8;
   int id = (int)blockIdx.x - G1, t, c, tx = threadIdx.x, lane = tx & 63,
       wv = uni(tx >> 6), i = lane & 15, q = lane >> 4;
   if (id < 0) {
@@ -380,16 +554,20 @@ __global__ __launch_bounds__(512, 1) void ipc(AxA ar,
     if (row < m)
       ax::arr<NB, true>(ar, row, tx, const_cast<char*>(X), (float*)L,
                         (int*)&L[64], flag);
-    if constexpr (SP) {  // the row groups become core units when their row is
-                         // out; the halves of a head on one XCD
+    if constexpr (SPL == 4) {
+      __syncthreads();
+      core<4>(A, part, ctr, *(CoreMem*)L, 0, row < 32 ? row & 7 : 8 + (row & 3),
+              row < 32 ? row >> 3 : (row - 32) >> 2, tx, units);
+    } else if constexpr (SP) {  // the row groups become core units when their
+                                // row is out; the halves of a head on one XCD
       __syncthreads();
       int h = (row >> 4) * 8 + (row & 7);
       if (h < A.nseq * 12)
-        core<true>(A, part, ctr, *(CoreMem*)L, h / 12, h % 12, (row >> 3) & 1,
-                   tx, units);
+        core<2>(A, part, ctr, *(CoreMem*)L, h / 12, h % 12, (row >> 3) & 1, tx,
+                units);
     } else if (row >= G0 && row - G0 < units)
-      core<false>(A, part, ctr, *(CoreMem*)L, (row - G0) / 12, (row - G0) % 12,
-                  0, tx, units);
+      core<1>(A, part, ctr, *(CoreMem*)L, (row - G0) / 12, (row - G0) % 12, 0,
+              tx, units);
     return;
   }
   {
@@ -491,7 +669,7 @@ __global__ __launch_bounds__(512, 1) void ipc(AxA ar,
 extern "C" int kda_entry_core(const Entry* a, const Core* k, hipStream_t s) {
   const bool sp = k->nseq <= 2;
   const int n =
-      NT * KS + (sp ? k->nseq * 16 + 16
+      NT * KS + (sp ? (k->nseq == 1 && SPL1 == 4 ? 48 : k->nseq * 16 + 16)
                     : (a->m + 7) / 8 * 8 + (k->nseq * 12 + 7) / 8 * 8);
   if (a->m <= 0 || a->m > 16 || a->m != k->nseq * Q || n > 256) return -1;
   hipGetLastError();
@@ -499,12 +677,14 @@ extern "C" int kda_entry_core(const Entry* a, const Core* k, hipStream_t s) {
 #define L_(NB, SP)                                                           \
   ipc<NB, SP><<<n, 512, 0, s>>>(a->ar, (const char*)a->X, (const char*)a->w, \
                                 (u4*)a->part, a->ctr, a->flag, a->m, KK, *k)
-#define C_(NB)       \
-  case NB:           \
-    if (sp)          \
-      L_(NB, true);  \
-    else             \
-      L_(NB, false); \
+#define C_(NB)              \
+  case NB:                  \
+    if (sp && k->nseq == 1) \
+      L_(NB, SPL1);         \
+    else if (sp)            \
+      L_(NB, 2);            \
+    else                    \
+      L_(NB, 1);            \
     break;
     C_(0) C_(1) C_(2) C_(3) C_(4) C_(5) C_(6) C_(7) C_(8) default : return -2;
   }

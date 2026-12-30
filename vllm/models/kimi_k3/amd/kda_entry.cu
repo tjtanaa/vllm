@@ -151,6 +151,13 @@ D float ws(float t) {
 D float s7(const float* p) {
   return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + p[6]);
 }
+// kda_entry_core.cu: the compiler moves these registers before KEYS waits for
+// them
+#ifdef KDA_ENTRY_PARTS
+  #define KEYS_WAIT "\n\ts_waitcnt lgkmcnt(0)"
+#else
+  #define KEYS_WAIT
+#endif
 struct AxA {
   const char* x;
   char* const* bufs;
@@ -175,7 +182,7 @@ D void arr(const AxA& a, int row, int tx, char* out, float* S, int* cn,
           // are asked for
   asm volatile(
       "s_load_dwordx8 %0, %3, 0x0\n\ts_load_dwordx8 %1, %3, "
-      "0x20\n\ts_load_dword %2, %4, 0x0"
+      "0x20\n\ts_load_dword %2, %4, 0x0" KEYS_WAIT
       : "=&s"(bl), "=&s"(bh), "=&s"(e)
       : "s"(a.bufs), "s"(cr)
       : "memory");

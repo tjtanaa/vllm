@@ -11,6 +11,9 @@ bits as from the two launches; recurrent states and the output may differ by rou
 
 Built with hipcc at load (20 s, once a node); one rank without a build turns it off on
 all. Off switch: VLLM_KIMI_AKR_KDA_ENTRY_CORE=0. A hot swap can replace `on`.
+
+With one request a head's state rows are split over four workgroups. Read at load:
+VLLM_KIMI_AKR_KDA_ENTRY_QUARTERS=0 goes back to two.
 """
 
 import ctypes
@@ -27,8 +30,9 @@ logger = logging.getLogger(__name__)
 MAX_ROWS, QUERY_ROWS = 16, (4, 6, 8)
 GROUPS, ALL_GROUPS = 200, 256  # of the product; compute units of the card
 # Two sets of sums, 200 workgroups x 16 KB each, all bits set = empty; words of the
-# launch parity, the finished core units and the sums of squares of 24 heads.
-SUM_BYTES, WORDS = 2 * GROUPS * 16 * 1024, 4096
+# launch parity, the finished core units, the sums of squares of 24 heads and, from word
+# 5120, two sets of 12 heads x 4 quarters x 32 sums.
+SUM_BYTES, WORDS = 2 * GROUPS * 16 * 1024, 8192
 SOURCE = os.path.join(os.path.dirname(kda_entry.SOURCE), "kda_entry_core.cu")
 _lib: ctypes.CDLL | None = None
 _work: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -48,6 +52,11 @@ def fits(rows: int, requests: int) -> bool:
     return rows <= MAX_ROWS and first + GROUPS <= ALL_GROUPS
 
 
+def _split() -> int:
+    """Workgroups a head in a step of one request."""
+    return 2 if os.environ.get("VLLM_KIMI_AKR_KDA_ENTRY_QUARTERS", "1") == "0" else 4
+
+
 def _build(rows: int, query_rows: int) -> bool:
     """Build or load the extension for mailboxes of `rows` rows."""
     global _lib
@@ -56,7 +65,12 @@ def _build(rows: int, query_rows: int) -> bool:
         with open(kda_entry.SOURCE, "rb") as f:
             tag = hashlib.sha256(f.read()).hexdigest()[:16]
         _lib = kda_in_core.load(
-            SOURCE, f"-DMAXR={rows}", f"-DQ={query_rows}", f"-DENTRY_{tag}"
+            SOURCE,
+            f"-DMAXR={rows}",
+            f"-DQ={query_rows}",
+            f"-DSPL1={_split()}",
+            f"-DWORDS={WORDS}",
+            f"-DENTRY_{tag}",
         )
         _lib.kda_entry_core.argtypes = [
             ctypes.POINTER(kda_entry._Entry),
@@ -98,10 +112,11 @@ def setup(layers, query_rows: int) -> int:
     _warm_up(layers[-1])
     logger.info(
         "Kimi-K3 KDA entry and core in one launch on %d layers, %d rows a request, up "
-        "to %d rows",
+        "to %d rows, %d workgroups a head with one request",
         len(layers),
         query_rows,
         MAX_ROWS,
+        _split(),
     )
     return len(layers)
 

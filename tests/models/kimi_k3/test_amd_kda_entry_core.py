@@ -146,6 +146,25 @@ def test_run_leaves_other_steps(fake, monkeypatch, why):
     assert not fake.calls
 
 
+@pytest.mark.parametrize("value,parts", [(None, 4), ("1", 4), ("0", 2)])
+def test_build_follows_the_quarters_switch(monkeypatch, value, parts):
+    name = "VLLM_KIMI_AKR_KDA_ENTRY_QUARTERS"
+    seen: set[str] = set()
+    monkeypatch.delenv(name, raising=False)
+    if value is not None:
+        monkeypatch.setenv(name, value)
+    lib = SimpleNamespace(kda_entry_core=SimpleNamespace())
+    monkeypatch.setattr(kda_entry_core, "_lib", None)
+
+    def load(*args):
+        seen.update(args)
+        return lib
+
+    monkeypatch.setattr(kda_in_core, "load", load)
+    assert kda_entry_core._build(384, 8)
+    assert {f"-DSPL1={parts}", f"-DWORDS={kda_entry_core.WORDS}"} <= seen
+
+
 def test_more_rows_never_look_at_the_step(fake, monkeypatch):
     monkeypatch.setattr(kda_in_core, "spec_metadata", None)
     assert kda_entry_core.run(_layer(), *_step(24)) is None
