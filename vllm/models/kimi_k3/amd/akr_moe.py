@@ -51,6 +51,7 @@ from vllm.models.kimi_k3.amd import (
     akr_runtime,
     akr_switch,
     expert_placement,
+    moe_tail,
 )
 
 logger = init_logger(__name__)
@@ -440,16 +441,11 @@ def forward(moe, x: torch.Tensor) -> torch.Tensor:
         cols = runner._up_proj_shard_size
         view = shared.narrow(1, comm.rank * cols, cols)
         if fold:
-            lib.allreduce_slots_rmsnorm_up_proj(
-                comm,
-                exp_out,
-                sort.reverse_sorted,
-                st.norm_weight,
-                st.up_weight,
-                view,
-                None,
-                st.eps,
-            )
+            order, w = sort.reverse_sorted, (st.norm_weight, st.up_weight)
+            if not moe_tail.run(exp_out, order, *w, view, st.eps):
+                lib.allreduce_slots_rmsnorm_up_proj(
+                    comm, exp_out, order, *w, view, None, st.eps
+                )
         else:
             lib.allreduce_latent_rmsnorm_up_proj(
                 comm, exp_out, st.norm_weight, st.up_weight, view, None, st.eps
@@ -612,6 +608,8 @@ def warm_tail(moe) -> None:
                 eps,
             )
     torch.accelerator.synchronize()
+    if st is not None and akr_switch.on("SLOT_FOLD"):
+        moe_tail.setup(norm_w, up_w, eps)
 
 
 @torch.inference_mode()
