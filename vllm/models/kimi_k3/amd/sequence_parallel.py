@@ -817,6 +817,12 @@ def _moe_tail(sp: _SPState, moe, runner, lat, x, ev_x, keep, rows, H, T, main):
     lat_cols = torch.empty(T, cw, dtype=torch.bfloat16, device=sp.dev)
     ss_part = torch.empty(T, dtype=torch.float32, device=sp.dev)
     ss = torch.empty(T, dtype=torch.float32, device=sp.dev)
+    if envs.VLLM_K3_SP_TAIL_ENTER_FIRST:
+        # Every rank is here before gate_up starts, see _moe_tail_rows.
+        N = lat.shape[1]
+        main.wait_event(
+            sp.on_side(lambda: sp.comm.rs_enter("p", T * N, ("cols", T, N)))
+        )
 
     def latent_rs(lat=lat):
         sp.comm.rs_cols(lat, "p", _CTAS_OVERLAP, out=lat_cols, ss=ss_part)

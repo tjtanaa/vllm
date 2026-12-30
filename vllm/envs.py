@@ -256,6 +256,7 @@ if TYPE_CHECKING:
     VLLM_K3_SP_SHARDQ: bool = False
     VLLM_K3_SP_DSA_OWN_INPUTS: bool = True
     VLLM_K3_SP_O_PROJ_ONE_PIECE: bool = True
+    VLLM_K3_SP_TAIL_ENTER_FIRST: bool = True
     VLLM_K3_SP_EARLY_INPUT: bool = True
     VLLM_K3_FUSED_INDEXER_PREP: bool = True
     VLLM_K3_INDEXER_SAMPLED_TOPK: bool = True
@@ -2004,6 +2005,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # in two pieces).
     "VLLM_K3_SP_O_PROJ_ONE_PIECE": lambda: bool(
         int(os.getenv("VLLM_K3_SP_O_PROJ_ONE_PIECE", "1"))
+    ),
+    # MoE tail of small sequence-parallel steps on ROCm: start the shared
+    # experts' first product only when every rank is ready for the latent
+    # exchange, so that the exchange runs beside it (0: start it at once).
+    "VLLM_K3_SP_TAIL_ENTER_FIRST": lambda: bool(
+        int(os.getenv("VLLM_K3_SP_TAIL_ENTER_FIRST", "1"))
     ),
     # With VLLM_K3_SP_ROW_PROJ=1 or 3: the MoE tail finishes own rows in halves and
     # sends the first half of a following KDA layer's input while it computes the

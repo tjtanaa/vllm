@@ -61,6 +61,15 @@ def _worker(rank: int, world: int, port: int) -> None:
     cols, ss = comm.rs_cols(lat, "p", 64)
     _close(cols, lat_sum[:, rank * 448 : (rank + 1) * 448])
     torch.testing.assert_close(ss, cols.float().pow(2).sum(1), rtol=1e-5, atol=1e-3)
+    # rs_enter runs its entry barrier, once: the next call has its own again.
+    barriers, barrier = [], comm._barrier
+    comm._barrier = lambda b: (barriers.append(b), barrier(b))
+    comm.rs_enter("p", ROWS * lat_cols, ("cols", ROWS, lat_cols))
+    for total in (2, 4):
+        again, ss2 = comm.rs_cols(lat, "p", 64)
+        assert torch.equal(again, cols) and torch.equal(ss2, ss)
+        assert len(barriers) == total
+    comm._barrier = barrier
 
     # allreduce_vec
     v = torch.randn(ROWS, device=dev, generator=gen)

@@ -544,12 +544,14 @@ class SPCollectives:
 
     def rs_cols(self, x, name, ctas, out=None, ss=None):
         """-> (own column block [T, N / world] of the sum, fp32 per-row sum of
-        squares of that block)."""
+        squares of that block). Skips its entry barrier after an rs_enter with
+        the key ("cols", T, N)."""
         T, N = x.shape
         CW = N // self.world
         assert T % BR == 0 and x.stride(1) == 1 and CW <= 1024
         b = self._buf(name, T * N)
-        self._barrier(b)
+        if b.prev_tag != ("cols", T, N):
+            self._barrier(b)
         _push_rs_cols[(ctas,)](
             x,
             x.stride(0),
@@ -809,7 +811,7 @@ class SPCollectives:
 
     def rs_enter(self, name, numel, key):
         """The entry barrier of a following rs_chunk sequence of the same key
-        (R, k, N), which then skips its own."""
+        (R, k, N) or of a following rs_cols, which then skips its own."""
         b = self._buf(name, numel)
         self._barrier(b)
         b.tag = key

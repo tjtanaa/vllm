@@ -36,7 +36,9 @@ class _FakeSP:
 
     def __init__(self, full_ss):
         self.full_ss = full_ss
-        self.comm = SimpleNamespace(rs_cols=self._rs_cols, allreduce_vec=self._vec)
+        self.comm = SimpleNamespace(
+            rs_enter=lambda *a: None, rs_cols=self._rs_cols, allreduce_vec=self._vec
+        )
 
     @staticmethod
     def _rs_cols(x, name, ctas, out, ss):
