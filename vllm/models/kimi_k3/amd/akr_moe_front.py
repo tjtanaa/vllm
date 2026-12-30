@@ -20,11 +20,14 @@ Rules of the exchange:
   `prepare`. If one rank fails between two launches, the numbers no longer agree:
   restart the engine, as for the other rank-to-rank kernels.
 
-Switches (read at load):
+Switches (read at load, the two that end in _LOW at every call; a captured graph
+keeps the form it was captured with):
 - VLLM_KIMI_AKR_MOE_FRONT=0: separate launches, as before.
 - VLLM_KIMI_AKR_MOE_SPLIT_DOWN=0: one launch, each rank computes all columns.
 - VLLM_KIMI_AKR_MOE_SHARED_DOWN_IN_FRONT=0: the shared down projection stays a
   launch of its own.
+- VLLM_KIMI_AKR_MOE_SHARED_DOWN_LOW=0: the same, only at 16 rows or fewer. Inside, it
+  saves a launch a layer (4 to 5 us); only split_low.py takes it there.
 - VLLM_KIMI_AKR_MOE_FRONT_WIDE=0: 193 to 384 rows (split form only) go back to the
   stock runner.
 - VLLM_KIMI_AKR_MOE_FRONT_LOW=0: up to 96 rows run the kernel of split.py again
@@ -111,6 +114,12 @@ def low_on() -> bool:
     return _on("MOE_FRONT_LOW")
 
 
+def shared_down_low_on() -> bool:
+    """Whether split_low.py runs the shared down projection at 16 rows or fewer too.
+    Read at every call, for a hot swap as `low_on`."""
+    return _on("MOE_SHARED_DOWN_LOW")
+
+
 def _launch_split(
     comm, x, w_down, w_router, bias, codes, scales, top_w, top_id, aux, w_shared,
     act, w_shared_down, shared, ws, low,
@@ -144,7 +153,7 @@ class Front:
         _, router = _kernels()
         self.comm = comm
         self.rows = frozenset(rows)
-        self.shared_lo = 17  # aiter sums smaller batches in another order
+        self.shared_lo = 17  # below: split_low.py only (`shared_down_low_on`)
         self.shared_hi = 0
         if _on("MOE_SHARED_DOWN_IN_FRONT"):
             # 224 groups: 0..rows-1 route tokens, 112 // world exchange, 112 multiply
@@ -162,16 +171,21 @@ class Front:
         shared_slabs = z(56 * 4 * 2 * top * 1024, torch.uint8)
         # The kernels keep their call tags in these buffers, so a buffer belongs to one
         # kernel: the flags to a tile count and form, the sort workspace to a row count.
-        # split_low.py has its own, so that a hot swap may go to split.py and back.
+        # split_low.py has its own, and so has each of its two forms at 16 rows or
+        # fewer, so that a hot swap may go to another kernel and back.
         slabs, flags = {}, {}
         self.ws = {}
-        low = [(m, True) for m in rows if self.low_fits(m)]
-        for m, is_low in [(m, False) for m in rows] + low:
+        forms = [(m, False, self.shared_down(m)) for m in rows]
+        for m in filter(self.low_fits, rows):
+            both = m < self.shared_lo and self.shared_hi > 0
+            insides = (False, True) if both else (self.shared_down(m),)
+            forms += [(m, True, inside) for inside in insides]
+        for m, is_low, inside in forms:
             tiles = (m + 15) // 16
-            key = (tiles, self.shared_down(m), is_low)
+            key = (tiles, inside, is_low)
             if key not in flags:
                 slabs[key], flags[key] = z(4 * 16 * tiles * EXPERTS), z(512)
-            self.ws[m, is_low] = (
+            self.ws[m, is_low, inside] = (
                 partial,
                 count,
                 slabs[key],
@@ -183,9 +197,11 @@ class Front:
     def low_fits(self, m: int) -> bool:
         return self.comm is not None and self.comm.world == 8 and m <= 16 * LOW_TILES
 
-    def shared_down(self, m: int) -> bool:
+    def shared_down(self, m: int, low: bool = False) -> bool:
         if m > MAX_M:
             return m <= self.wide_shared_hi
+        if m < self.shared_lo:
+            return low and self.shared_hi > 0 and shared_down_low_on()
         return self.shared_lo <= m <= self.shared_hi
 
     def __call__(self, moe, x: torch.Tensor, aux: dict):
@@ -193,7 +209,8 @@ class Front:
         m, dev = x.shape[0], x.device
         gate, shared = moe.gate, moe.shared_experts
         w_down = moe.experts.routed_input_transform.weight.data
-        inside = self.shared_down(m)
+        low = self.low_fits(m) and low_on()
+        inside = self.shared_down(m, low)
 
         def new(*shape, dtype=torch.bfloat16):
             return torch.empty(shape, dtype=dtype, device=dev)
@@ -209,16 +226,15 @@ class Front:
         )  # fmt: skip
         w_out = shared.down_proj.weight.data
         if self.comm is not None:
-            low = self.low_fits(m) and low_on()
-            _launch_split(self.comm, *head, w_out, out, self.ws[m, low], low)
+            _launch_split(self.comm, *head, w_out, out, self.ws[m, low, inside], low)
         elif inside:
             from vllm.models.kimi_k3.amd.ops.third_party.moe_front import fsh
 
-            fsh.launch(*head, w_out, out, self.ws[m, False])
+            fsh.launch(*head, w_out, out, self.ws[m, False, inside])
         else:
             from vllm.models.kimi_k3.amd.ops.third_party.moe_front import frh
 
-            frh.launch(*head, self.ws[m, False])
+            frh.launch(*head, self.ws[m, False, inside])
         return codes, scales, out if inside else shared.down_proj(act)[0]
 
 
@@ -288,7 +304,7 @@ def prepare(moes: list, rows: list[int], aux_of) -> None:
         "Kimi-K3 MoE front: one launch, latent down projection %s, shared down "
         "projection inside at %d..%d rows, %d row counts up to %d",
         f"split over {comm.world} ranks" if comm is not None else "on every rank",
-        new.shared_lo,
+        1 if new.shared_down(1, new.low_fits(1) and low_on()) else new.shared_lo,
         new.shared_hi,
         len(rows),
         rows[-1],
