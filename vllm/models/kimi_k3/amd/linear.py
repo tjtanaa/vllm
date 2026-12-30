@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import contextlib
 from collections.abc import Iterable
 from typing import Any, cast
 
@@ -85,6 +86,7 @@ from vllm.models.kimi_k3.amd import (
     akr_target,
     expert_placement,
     kda_entry,
+    oproj_exchange,
     sequence_parallel,
 )
 from vllm.models.kimi_k3.amd.dsa import KimiK3DSAAttention
@@ -886,6 +888,8 @@ class KimiDecoderLayer(nn.Module):
         # kda_entry: address of this layer's flag words; 0: AttnRes and in_proj run as
         # two launches
         self._kda_entry_flag = 0
+        # oproj_exchange: o_proj and the exchange behind it may run as one launch
+        self._oproj_exchange = False
         attn_res_block_size = config.attn_res_block_size
         self.use_attn_residuals = attn_res_block_size is not None
         if attn_res_block_size is not None:
@@ -1017,7 +1021,13 @@ class KimiDecoderLayer(nn.Module):
         if self.is_block_write_layer:
             prefix_sum = None
 
-        hidden_states = self._run_self_attn(positions, hidden_states, **attn_kwargs)
+        held = oproj_exchange.takes(self, block_residual)
+        with (
+            oproj_exchange.held_back(self.self_attn.o_proj)
+            if held
+            else contextlib.nullcontext()
+        ):
+            hidden_states = self._run_self_attn(positions, hidden_states, **attn_kwargs)
 
         mlp_valid_blocks = self.prev_valid_blocks + (
             1 if self.is_block_write_layer else 0
@@ -1025,7 +1035,18 @@ class KimiDecoderLayer(nn.Module):
         mlp_quant_key = (
             self.mlp.get_input_quant_key() if isinstance(self.mlp, KimiMLP) else None
         )
-        if self._akr_attn_deferred:
+        joined = None
+        if held:
+            # hidden_states is the input of o_proj
+            if mlp_quant_key is None:
+                joined = oproj_exchange.run(
+                    self, hidden_states, prefix_sum, block_residual, mlp_valid_blocks
+                )
+            if joined is None:
+                hidden_states = self.self_attn.o_proj(hidden_states)[0]
+        if joined is not None:
+            hidden_states, prefix_sum = joined
+        elif self._akr_attn_deferred:
             # hidden_states is the o_proj TP partial
             hidden_states, prefix_sum = _apply_attn_res_partial(
                 prefix_sum,
@@ -1672,6 +1693,7 @@ class KimiLinearForCausalLM(
         if fused_ar:
             akr_attnres.warm_up(layers[0])
             kda_entry.setup(layers)
+            oproj_exchange.setup(layers)
         kda_layer = next(
             (
                 layer.self_attn
