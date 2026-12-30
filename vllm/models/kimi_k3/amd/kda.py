@@ -361,7 +361,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         mixed_qkv, g_proj_states, f_a, beta = projected[:4]
 
         # Route `kda_decode` runs f_b in its own launch.
-        g1 = None if self.use_akr_decode else self._project_gate(f_a)
+        use_route = self.use_akr_decode and akr_routes.is_kda_decode_step(self.prefix)
+        g1 = None if use_route else self._project_gate(f_a)
         beta = beta.unsqueeze(0)
         g2 = rearrange(g_proj_states, "... (h d) -> ... h d", d=self.head_dim)
 
@@ -431,18 +432,13 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             conv_state = conv_state.transpose(-1, -2)
 
         if g1 is None:
-            if (
-                spec_sequence_masks is not None
-                and m.num_prefills == 0
-                and m.num_decodes == 0
-                and akr_routes.kda_decode(
-                    self,
-                    projected_qkvgfab,
-                    conv_state,
-                    recurrent_state,
-                    m,
-                    core_attn_out[0],
-                )
+            if akr_routes.kda_decode(
+                self,
+                projected_qkvgfab,
+                conv_state,
+                recurrent_state,
+                m,
+                core_attn_out[0],
             ):
                 return
             g1 = self._project_gate(f_a)

@@ -6,21 +6,45 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from vllm.config import CUDAGraphMode
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, covered
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 if TYPE_CHECKING:
     from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
-    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 ROUTES = AmdKernelsRoutes("kimi_k3", ("kda_decode",))
 
 
 def kda_decode_on(layer: "KimiK3DeltaAttention") -> bool:
-    """Whether `layer` tries route `kda_decode` on its spec decode batches."""
+    """Whether route `kda_decode` has a kernel for `layer`."""
+    if (
+        not ROUTES.on("kda_decode")
+        or layer.gate_lower_bound is None
+        or layer.decode_conv1d_weight is None
+        or not hasattr(layer.f_b_proj, "weight")  # packed quantized weights
+    ):
+        return False
+    from amd_kernels.attention import kda_common
+
+    shape = (layer.local_num_heads, layer.head_dim)
+    return shape in kda_common.kda_decode_fb_gate_spec_shapes()
+
+
+def is_kda_decode_step(prefix: str) -> bool:
+    """Whether this step is one route `kda_decode` serves: spec-only, and not in a
+    piecewise graph, which captures f_b but runs the rest of KDA eagerly."""
+    context = get_forward_context()
+    if context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
+        return False
+    metadata = context.attn_metadata
+    m = metadata.get(prefix) if isinstance(metadata, dict) else None
     return (
-        ROUTES.on("kda_decode")
-        and layer.gate_lower_bound is not None
-        and layer.decode_conv1d_weight is not None
+        isinstance(m, GDNAttentionMetadata)
+        and m.num_spec_decodes > 0
+        and m.num_prefills == 0
+        and m.num_decodes == 0
     )
 
 
@@ -29,7 +53,7 @@ def kda_decode(
     proj: torch.Tensor,
     conv_state: torch.Tensor,
     recurrent_state: torch.Tensor,
-    m: "GDNAttentionMetadata",
+    m: GDNAttentionMetadata,
     out: torch.Tensor,
 ) -> bool:
     """Route `kda_decode` (attention.kda_common.kda_decode_fb_gate_spec): the f_b

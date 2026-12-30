@@ -769,7 +769,7 @@ def test_kda_decode_route_matches_stock_layer(
 ) -> None:
     """A spec-only step of the layer gives the stock result through the route."""
     from tests.v1.attention.utils import create_vllm_config
-    from vllm.config import set_current_vllm_config
+    from vllm.config import CUDAGraphMode, set_current_vllm_config
     from vllm.forward_context import set_forward_context
     from vllm.models.kimi_k3.amd import akr_routes
     from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
@@ -803,7 +803,7 @@ def test_kda_decode_route_matches_stock_layer(
         num_decode_tokens=0,
         num_spec_decodes=num_reqs,
         num_spec_decode_tokens=num_tokens,
-        num_actual_tokens=num_tokens,
+        num_actual_tokens=num_tokens + padding,
         spec_query_start_loc=sb.query_start_loc,
         spec_state_indices_tensor=sb.state_indices,
         spec_sequence_masks=torch.ones(num_reqs, dtype=torch.bool, device="cuda"),
@@ -820,11 +820,13 @@ def test_kda_decode_route_matches_stock_layer(
 
     monkeypatch.setattr(akr_routes, "kda_decode", record)
 
-    def run(use_route: bool):
+    def run(use_route: bool, mode: CUDAGraphMode = CUDAGraphMode.NONE):
         layer.use_akr_decode = use_route
         states = (sb.inp.conv_state.clone(), sb.inp.recurrent_state.clone())
         layer.kv_cache = states
-        with set_forward_context({prefix: metadata}, vllm_config):
+        with set_forward_context(
+            {prefix: metadata}, vllm_config, cudagraph_runtime_mode=mode
+        ):
             out = layer(hidden_states, torch.arange(num_tokens, device="cuda"))
         return out[:num_tokens], *states
 
@@ -835,3 +837,8 @@ def test_kda_decode_route_matches_stock_layer(
     torch.testing.assert_close(actual_conv, expected_conv, atol=0, rtol=0)
     torch.testing.assert_close(actual_state, expected_state, atol=2e-3, rtol=3e-2)
     torch.testing.assert_close(actual_out, expected_out, atol=3e-2, rtol=3e-2)
+
+    # Piecewise graphs capture the f_b GEMM, so they keep the stock path.
+    piecewise_out, *_ = run(use_route=True, mode=CUDAGraphMode.PIECEWISE)
+    assert served == [True]
+    torch.testing.assert_close(piecewise_out, expected_out, atol=0, rtol=0)

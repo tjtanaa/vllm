@@ -135,4 +135,4 @@ are declared in `vllm/models/kimi_k3/amd/akr_routes.py`.
 
 | Route | Replaces | Rows |
 | --- | --- | --- |
-| `kda_decode` | KDA speculative decode: the `f_b` GEMM, then AITER's fused convolution, recurrence and gated norm, in one launch | speculative decode steps with up to 8 tokens per request |
+| `kda_decode` | KDA speculative decode: the `f_b` GEMM, then AITER's fused convolution, recurrence and gated norm, in one launch | speculative decode steps with up to 8 tokens per request, outside piecewise graphs |
