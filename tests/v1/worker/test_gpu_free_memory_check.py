@@ -25,7 +25,9 @@ def test_counts_what_torch_may_still_take(monkeypatch, free, reserved, ok):
     monkeypatch.setattr(mr.current_platform, "is_rocm", lambda: True, raising=False)
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda: 230 * GIB)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (free * GIB, 500 * GIB))
+    monkeypatch.setattr(
+        torch.accelerator, "get_memory_info", lambda: (free * GIB, 500 * GIB)
+    )
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: reserved * GIB)
     # A cap of 250 GiB.
     monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", lambda: 0.5)

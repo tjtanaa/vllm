@@ -117,6 +117,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 from vllm.v1.worker.gpu.cudagraph_utils import (
     profile_cudagraph_memory as _profile_cudagraph_memory,
 )
+from vllm.v1.worker.gpu.device_memory import mem_get_info
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.ec_connector import get_ec_connector
 from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
@@ -210,7 +211,7 @@ def _cap_allocator_headroom() -> None:
     if gib <= 0 or not current_platform.is_rocm():
         return
     torch.accelerator.synchronize()
-    free, total = torch.cuda.mem_get_info()
+    free, total = mem_get_info()
     reserved = torch.cuda.memory_reserved()
     nontorch = total - free - reserved
     cap = total - nontorch - gib * (1 << 30)
@@ -246,7 +247,7 @@ def check_free_memory_after_warmup() -> None:
         return
     torch.accelerator.synchronize()
     gib = 1 << 30
-    free, total = (x / gib for x in torch.cuda.mem_get_info())
+    free, total = (x / gib for x in mem_get_info())
     reserved = torch.cuda.memory_reserved() / gib
     allocated = torch.accelerator.memory_allocated() / gib
     cap = torch.cuda.get_per_process_memory_fraction() * total

@@ -151,6 +151,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_DCP_VUP_RS: bool = False
     VLLM_ROCM_DSA_MULTISTREAM: bool = False
     VLLM_ROCM_MEM_HEADROOM_GIB: float = 0.0
+    VLLM_ROCM_COUNT_VRAM_IN_USE: bool = False
     VLLM_ROCM_MIN_FREE_GIB: float = 0.0
     VLLM_TORCH_CACHE_GROWTH_MIB: int = 0
     VLLM_TORCH_CACHE_MIN_ROOM_MIB: int = 0
@@ -1475,6 +1476,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ROCM_MEM_HEADROOM_GIB": lambda: float(
         os.getenv("VLLM_ROCM_MEM_HEADROOM_GIB", "0")
+    ),
+    # Take the memory in use for that headroom (and VLLM_ROCM_MIN_FREE_GIB) from the
+    # kernel driver: the runtime counts 2 MiB for every captured graph, which takes
+    # a fraction of it.
+    "VLLM_ROCM_COUNT_VRAM_IN_USE": lambda: bool(
+        int(os.getenv("VLLM_ROCM_COUNT_VRAM_IN_USE", "0"))
     ),
     # Stop the start if, after warm-up, a GPU has less than this many GiB left for
     # non-torch memory (scratch, RCCL, HIP graphs) once torch has grown to its cap.
