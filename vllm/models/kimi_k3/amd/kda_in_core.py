@@ -24,7 +24,7 @@ import torch
 logger = logging.getLogger(__name__)
 LO, HI, N, K = 113, 192, 6288, 7168
 SOURCE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "kda_in_core.cu")
-_PTRS = ["fbw", "alog", "dtb", "cw", "cs", "state", "idx", "acc", "nw", "out"]
+_PTRS = ["fbw", "a_log", "dtb", "cw", "cs", "state", "idx", "acc", "nw", "out"]
 _lib = _failed = None
 _work: dict = {}
 

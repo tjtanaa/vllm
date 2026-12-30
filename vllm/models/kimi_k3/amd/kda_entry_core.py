@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The attention half of a Kimi-K3 KDA layer up to o_proj as one launch for a few rows
-(kda_entry_core.cu): the launch of `kda_entry` and the KDA decode core (`akr_kda`) behind
-it. The core's workgroups load the states and weights while the product runs.
+(kda_entry_core.cu): the launch of `kda_entry` and the KDA decode core (`akr_kda`)
+behind it. The core's workgroups load the states and weights while the product runs.
 
-It takes pure spec-verify steps of at most `MAX_ROWS` rows, 4, 6 or 8 rows a request, with
-one state slot a token. For any other step `run` returns None with nothing launched and
-the layer goes on as before. Prefix, bank and conv states get the same bits as from the
-two launches; recurrent states and the output may differ by rounding.
+It takes pure spec-verify steps of at most `MAX_ROWS` rows, 4, 6 or 8 rows a request,
+with one state slot a token. For any other step `run` returns None with nothing
+launched and the layer goes on as before. Prefix, bank and conv states get the same
+bits as from the two launches; recurrent states and the output may differ by rounding.
 
 Built with hipcc at load (20 s, once a node); one rank without a build turns it off on
 all. Off switch: VLLM_KIMI_AKR_KDA_ENTRY_CORE=0. A hot swap can replace `on`.
@@ -58,8 +58,11 @@ def _build(rows: int, query_rows: int) -> bool:
         _lib = kda_in_core.load(
             SOURCE, f"-DMAXR={rows}", f"-DQ={query_rows}", f"-DENTRY_{tag}"
         )
-        args = [ctypes.POINTER(kda_entry._Entry), ctypes.POINTER(kda_in_core.Core)]
-        _lib.kda_entry_core.argtypes = [*args, ctypes.c_void_p]
+        _lib.kda_entry_core.argtypes = [
+            ctypes.POINTER(kda_entry._Entry),
+            ctypes.POINTER(kda_in_core.Core),
+            ctypes.c_void_p,
+        ]
         _lib.kda_entry_core.restype = ctypes.c_int
     except Exception as err:
         _lib = None
@@ -74,9 +77,7 @@ def setup(layers, query_rows: int) -> int:
     global _work, _query_rows
     for layer in layers:
         layer._kda_entry_core = False
-    layers = [
-        x for x in layers if x._kda_entry_flag and kda_in_core.fits(x.self_attn)
-    ]
+    layers = [x for x in layers if x._kda_entry_flag and kda_in_core.fits(x.self_attn)]
     if not on() or not layers or query_rows not in QUERY_ROWS:
         return 0
     from amd_kernels.norm.allreduce_attnres_rmsnorm_h7168_ranks8 import kernel
@@ -120,7 +121,7 @@ def _padding(requests: int, q: int, device) -> SimpleNamespace:
 
 
 def _warm_up(layer) -> None:
-    """One launch with padding requests (state slot 0: nothing is kept) for each form."""
+    """One launch with padding requests (state slot 0, nothing is kept) a form."""
     w, q = layer.self_attn.in_proj_qkvgfab.weight, _query_rows
     kw = dict(device=w.device)
     for n in range(1, MAX_ROWS // q + 1):
@@ -170,8 +171,8 @@ def _launch(layer, prefix, bank, partial, m, conv, state) -> torch.Tensor | None
 
 def run(layer, prefix, bank, partial) -> torch.Tensor | None:
     """The input of o_proj, [rows, 12, 128], of a KDA decoder layer; arguments and side
-    effects as `kda_entry.run`, and the states of the step are written. None: nothing was
-    launched."""
+    effects as `kda_entry.run`, and the states of the step are written. None: nothing
+    was launched."""
     if not layer._kda_entry_core or not 0 < partial.shape[0] <= MAX_ROWS or not on():
         return None
     if akr_runtime.attnres_comm is None:

@@ -150,9 +150,9 @@ def _warm_up(layer) -> None:
 
 
 def arguments(layer, prefix, bank, partial, work, out) -> tuple[_Entry, Any] | None:
-    """The arguments of the launch for this call and the buffer of the normed rows, which
-    has to live until the launch is queued. `work`: partial sums and counters. None: the
-    call does not fit."""
+    """The arguments of the launch for this call and the buffer of the normed rows,
+    which has to live until the launch is queued. `work`: partial sums and counters.
+    None: the call does not fit."""
     rows = partial.shape[0]
     proj, norm = layer.self_attention_res_proj, layer.self_attention_res_norm
     out_norm, blocks = layer.input_layernorm, layer.prev_valid_blocks
