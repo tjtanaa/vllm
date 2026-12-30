@@ -391,12 +391,21 @@ def test_release_drops_every_graph(monkeypatch):
             "clear_all_graphs",
             lambda n=name: calls.append(n),
         )
+    monkeypatch.setattr(
+        hot_reload.torch.accelerator, "synchronize", lambda: calls.append("wait")
+    )
+    # Old compiled kernels leave GPU memory only once Inductor forgets them.
+    monkeypatch.setattr(
+        hot_reload.PyCodeCache, "cache_clear", lambda: calls.append("forget")
+    )
     hot_reload._release_cuda_graphs(worker)
     assert calls == [
+        "wait",
         "encoder",
         "CUDAGraphWrapper",
         "BreakableCUDAGraphWrapper",
         "managers",
+        "forget",
     ]
 
 

@@ -28,6 +28,7 @@ import msgspec
 import numpy as np
 import torch
 import torch.nn as nn
+from torch._inductor.codecache import PyCodeCache
 
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
@@ -333,6 +334,8 @@ def _runner(worker: "Worker") -> "GPUModelRunner":
 
 def _release_cuda_graphs(worker: "Worker") -> None:
     """Release every captured graph and move to a fresh graph pool."""
+    # The GPU may still run the graphs and the compiled kernels freed below.
+    torch.accelerator.synchronize()
     runner = _runner(worker)
     if runner.model_state.supports_mm_inputs:
         runner.model_state.encoder_runner.clear()
@@ -340,6 +343,10 @@ def _release_cuda_graphs(worker: "Worker") -> None:
     CUDAGraphWrapper.clear_all_graphs()
     BreakableCUDAGraphWrapper.clear_all_graphs()
     worker.elastic_ep_executor._release_cuda_graphs()
+    # Its torch.compiler.reset() keeps every module Inductor ever loaded. Their
+    # kernels stay in GPU memory, 2 MiB each on ROCm, and each re-capture compiles
+    # new ones.
+    PyCodeCache.cache_clear()
 
 
 def _recapture_cuda_graphs(worker: "Worker") -> None:
