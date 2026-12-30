@@ -60,6 +60,7 @@ def _fake_layer(layer_idx, deferred_attn, prev_deferred, dev):
         post_attention_layernorm=norm(),
         _akr_attn_deferred=deferred_attn,
         _akr_prev_deferred=prev_deferred,
+        _kda_entry_flag=0,
         _akr_mlp_deferred=False,
     )
     fake._run_self_attn = lambda positions, h: h * 0.25 + attn_w
