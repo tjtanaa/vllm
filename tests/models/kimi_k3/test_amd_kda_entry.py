@@ -76,6 +76,7 @@ def test_run_passes_the_call(fake, rows, write_idx):
     layer = _layer(lambda *s: torch.zeros(s, dtype=BF16), write_idx=write_idx)
     prefix, bank, partial = _step(rows, H + 8)
     out = kda_entry.run(layer, prefix, bank, partial)
+    assert out is not None
     assert out.shape == (rows, N) and out.dtype == BF16
     (entry,) = fake.calls
     ex = entry.exchange
@@ -123,18 +124,23 @@ def test_decoder_layer_uses_the_product(monkeypatch, taken, prev_partial):
     from vllm.models.kimi_k3.amd import linear
 
     seen, order = {}, []
-    monkeypatch.setattr(
-        kda_entry, "run", lambda *a: order.append("entry") or ("p" if taken else None)
-    )
+
+    def entry(*a):
+        order.append("entry")
+        return "p" if taken else None
+
+    def reduced(*a, **k):
+        order.append("reduced")
+        return "x"
+
+    monkeypatch.setattr(kda_entry, "run", entry)
 
     def partial_ar(*a, partial, return_prefix=False, **k):
         order.append("partial")
         return ("h", "prefix") if return_prefix else "x"
 
     monkeypatch.setattr(linear, "_apply_attn_res_partial", partial_ar)
-    monkeypatch.setattr(
-        linear, "_apply_attn_res", lambda *a, **k: order.append("reduced") or "x"
-    )
+    monkeypatch.setattr(linear, "_apply_attn_res", reduced)
     layer = _layer(lambda *s: torch.zeros(s, dtype=BF16))
     layer._akr_attn_deferred, layer._akr_mlp_deferred = True, False
     layer.mlp_res_proj = layer.mlp_res_norm = layer.post_attention_layernorm = None
@@ -160,7 +166,7 @@ def _rank(rank, world, port, results):
     import torch.distributed as dist
     from amd_kernels.norm.attnres_rmsnorm_common import attnres_comm
 
-    torch.cuda.set_device(rank)
+    torch.accelerator.set_device_index(rank)
     device = torch.device("cuda", rank)
     dist.init_process_group(
         "gloo", f"tcp://127.0.0.1:{port}", rank=rank, world_size=world
@@ -169,7 +175,7 @@ def _rank(rank, world, port, results):
     tp = SimpleNamespace(world_size=world, cpu_group=None)
     from vllm.distributed import parallel_state
 
-    parallel_state.get_tp_group = lambda: tp
+    parallel_state.get_tp_group = lambda: tp  # type: ignore[assignment, return-value]
     kda_entry._is_kda = lambda layer: True
     shared = torch.Generator(device).manual_seed(0)
     own = torch.Generator(device).manual_seed(rank + 1)
@@ -199,7 +205,9 @@ def _rank(rank, world, port, results):
                 block_write_idx=-1 if write_idx is None else write_idx,
             )
             ref = hidden.float() @ layer.self_attn.in_proj_qkvgfab.weight.float().t()
-            out = kda_entry.run(layer, prefix, bank, partial).float()
+            got = kda_entry.run(layer, prefix, bank, partial)
+            assert got is not None
+            out = got.float()
             assert torch.equal(prefix, p2) and torch.equal(bank, b2)
             worst = max(worst, float((out - ref).norm() / ref.norm()))
     results.put(worst)
@@ -208,7 +216,7 @@ def _rank(rank, world, port, results):
 
 def test_eight_ranks_match_two_launches():
     pytest.importorskip("amd_kernels")
-    if torch.cuda.device_count() < 8:
+    if torch.accelerator.device_count() < 8:
         pytest.skip("needs eight GPUs")
     from vllm.platforms.rocm import on_gfx950
 

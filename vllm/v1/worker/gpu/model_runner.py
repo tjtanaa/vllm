@@ -212,7 +212,7 @@ def _cap_allocator_headroom() -> None:
         return
     torch.accelerator.synchronize()
     free, total = mem_get_info()
-    reserved = torch.cuda.memory_reserved()
+    reserved = torch.accelerator.memory_reserved()
     nontorch = total - free - reserved
     cap = total - nontorch - gib * (1 << 30)
     allocated = torch.accelerator.memory_allocated()
@@ -248,7 +248,7 @@ def check_free_memory_after_warmup() -> None:
     torch.accelerator.synchronize()
     gib = 1 << 30
     free, total = (x / gib for x in mem_get_info())
-    reserved = torch.cuda.memory_reserved() / gib
+    reserved = torch.accelerator.memory_reserved() / gib
     allocated = torch.accelerator.memory_allocated() / gib
     cap = torch.cuda.get_per_process_memory_fraction() * total
     room = max(0.0, cap - reserved)

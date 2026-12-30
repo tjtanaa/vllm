@@ -104,6 +104,7 @@ def test_run_passes_the_step(fake, requests):
     fake.m = kda_entry_core._padding(requests, 6, "cpu")
     layer, (prefix, bank, partial) = _layer(), _step(6 * requests)
     out = kda_entry_core.run(layer, prefix, bank, partial)
+    assert out is not None
     assert out.shape == (6 * requests, 12, 128) and out.dtype == BF16
     ((entry, core),) = fake.calls
     assert (entry.exchange.x, entry.exchange.prefix) == (
@@ -111,6 +112,7 @@ def test_run_passes_the_step(fake, requests):
         prefix.data_ptr(),
     )
     assert (entry.rows, entry.blocks, entry.out) == (6 * requests, 2, None)
+    assert kda_entry_core._work is not None
     assert entry.part == kda_entry_core._work[0].data_ptr()
     conv, state = layer.self_attn.kv_cache
     assert (core.cs, core.state) == (conv.data_ptr(), state.data_ptr())
@@ -166,12 +168,17 @@ def test_decoder_layer_hands_the_core_output_on(monkeypatch, taken):
     from vllm.models.kimi_k3.amd import linear
 
     seen, order = {}, []
-    monkeypatch.setattr(
-        kda_entry_core,
-        "run",
-        lambda *a: order.append("core") or ("c" if taken else None),
-    )
-    monkeypatch.setattr(kda_entry, "run", lambda *a: order.append("entry") or "p")
+
+    def core(*a):
+        order.append("core")
+        return "c" if taken else None
+
+    def entry(*a):
+        order.append("entry")
+        return "p"
+
+    monkeypatch.setattr(kda_entry_core, "run", core)
+    monkeypatch.setattr(kda_entry, "run", entry)
     monkeypatch.setattr(
         linear, "_apply_attn_res_partial", lambda *a, **k: ("h", "prefix")
     )

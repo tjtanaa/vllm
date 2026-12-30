@@ -49,7 +49,7 @@ def test_the_cap_of_torch(monkeypatch, vram_used, switch, cap):
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda: 60 * GIB)
     monkeypatch.setattr(torch.accelerator, "reset_peak_memory_stats", lambda: None)
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 70 * GIB)
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda: 70 * GIB)
     caps: list[float] = []
     monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", caps.append)
     mr._cap_allocator_headroom()
