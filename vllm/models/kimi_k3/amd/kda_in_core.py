@@ -202,13 +202,17 @@ def fill(states, m) -> None:
 def before_step(layers, m, block_size) -> None:
     """From the metadata builder of a KV cache group, before each forward."""
     states = [x.kv_cache[1] for x in layers if getattr(x, "_kda_in_core", False)]
-    if not states or os.environ.get("VLLM_KIMI_AKR_KDA_STATE_ONCE", "1") == "0":
-        return
-    for s in states:
-        make_tags(s)
-    for x in layers:
-        x.kda_block_size = block_size
-    if m.spec_state_indices_tensor is not None and not takes(m, m.num_actual_tokens):
+    on = os.environ.get("VLLM_KIMI_AKR_KDA_STATE_ONCE", "1") != "0"
+    if on:
+        for s in states:
+            make_tags(s)
+        for x in layers:
+            x.kda_block_size = block_size
+    idx = m.spec_state_indices_tensor
+    # A full graph has the rows of its padded batch, and they decide who runs the step.
+    if idx is not None and not (
+        on and takes(m, m.num_actual_tokens) and 4 * idx.shape[0] <= HI
+    ):
         fill(states, m)
 
 
