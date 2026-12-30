@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 // Kimi-K3 KDA decode step as ONE launch: in_proj (BF16, out[m, 6288] = X[m,
 // 7168] @ W^T), f_b, causal conv, delta rule and gated RMSNorm. Host side:
-// kda_in_core.py. 4 rows a request, one state slot a token, m <= 192.
+// kda_in_core.py. 4 rows a request, one state slot a token, m <= 192. With tags
+// the step writes one full state a request and records of the other rows (see
+// Pre); without (tag = 0) it writes the state of every row.
 //
 // Product: a workgroup = one tile of 128 columns x one of KS chunks of K; WM x
 // WN waves split its rows and columns. RS stages of 64 K are in flight, X and W
@@ -70,7 +72,17 @@ struct Core {
   long cs_slot, st_slot;
   int cs_pos, idx_stride, out_stride, nseq;
   float lbc, eps;
+  const char* pos;
+  int psz, block, near;
+  int* tag;
 };
+// a request whose first row is within `near` tokens of a block border writes
+// all four states: the runner copies the accepted one into the next block
+D bool full_(const Core& A, int n) {
+  if (!A.tag) return true;
+  int q = ((const int*)A.pos)[4L * n * A.psz] % A.block;
+  return q < A.near || q >= A.block - A.near;
+}
 D float bff(unsigned v) { return __builtin_bit_cast(float, v << 16); }
 D float rbf(float x) {
   unsigned b = __builtin_bit_cast(unsigned, x);
@@ -104,12 +116,18 @@ D float wsum(float a) {  // sum over the 64 lanes, in every lane
 constexpr int T4 = 4, LP = 1536;
 struct CoreMem {
   u4 px[7 * 5 * 16];
-  f4 cw[3 * 4 * 32], sets[T4 * 5 * 32];
+  f4 rec[3 * 96], cw[3 * 4 * 32], sets[T4 * 5 * 32];
   float sc[8], pt[T4 * 8], ob[T4 * 128];
 };
+// One full state a step: the one after row 0, in the slot of row 0. Rows 1 to 3
+// leave a record in their own slot, 1536 bytes a head: key, decay (128 floats
+// each), error (128); tag[slot * 12 + head] = 1 says that a slot holds a
+// record. The next step takes the state of row 0 and applies the records of the
+// accepted rows with the operations of the token loop.
 struct Pre {
   f4 S[2][4];
-  int slot0, seed, cslot;
+  bool full;
+  int nrec, seed, cslot;
   int slots[4];
 };
 D void core_pre(const Core& A, int n, int hv, int w, int lane,
@@ -118,13 +136,16 @@ D void core_pre(const Core& A, int n, int hv, int w, int lane,
   int na = ((const int*)A.acc)[n];
   for (int k = 0; k < 4; k++) P.slots[k] = ix[k];
   P.seed = na > 1 ? na - 1 : 0;
-  P.slot0 = P.seed == 0   ? P.slots[0]
-            : P.seed == 1 ? P.slots[1]
-            : P.seed == 2 ? P.slots[2]
-                          : P.slots[3];
+  int sl = P.seed == 0   ? P.slots[0]
+           : P.seed == 1 ? P.slots[1]
+           : P.seed == 2 ? P.slots[2]
+                         : P.slots[3];
   P.cslot = P.slots[0];
+  P.nrec = P.seed && A.tag && A.tag[sl * 12 + hv] ? P.seed : 0;
+  int slot0 = P.nrec ? P.slots[0] : sl;
+  P.full = full_(A, n);
   int s = lane & 7, v0 = w * 16 + (lane >> 3) * 2;
-  const f4* src = (const f4*)(A.state + P.slot0 * A.st_slot + (long)hv * 65536);
+  const f4* src = (const f4*)(A.state + slot0 * A.st_slot + (long)hv * 65536);
 #pragma unroll
   for (int i = 0; i < 2; i++)
 #pragma unroll
@@ -191,6 +212,20 @@ D void core(const Core& A, const u4* part, CoreMem& M, int n, int hv, int tx,
     cwl = ((const f4*)
                A.cw)[(((tx >> 7) * 4 + ((tx >> 5) & 3)) * LP + hv * 128) / 4 +
                      (tx & 31)];
+  // (a select between the slots would become a select of addresses inside P and
+  // put the whole state into scratch memory)
+  f4 rcl = {0, 0, 0, 0};
+  {
+    int rs1 = P.slots[1], rs2 = P.slots[2], rs3 = P.slots[3];
+    asm volatile("" : "+v"(rs1), "+v"(rs2), "+v"(rs3));
+    if (tx < 288 && P.nrec)
+      rcl = ((const f4*)(A.state +
+                         (long)(tx < 96    ? rs1
+                                : tx < 192 ? rs2
+                                           : rs3) *
+                             A.st_slot +
+                         (long)hv * 65536))[tx % 96];
+  }
   float aexp = expf(((const float*)A.a_log)[hv]);
   u4 bfr[4];
 #pragma unroll
@@ -237,6 +272,7 @@ D void core(const Core& A, const u4* part, CoreMem& M, int n, int hv, int tx,
     M.sc[2 * (tx & 3) + 1] = sig(rbf(v));
   }
   if (tx < 384) M.cw[tx] = cwl;
+  if (tx < 288) M.rec[tx] = rcl;
   if (tx < 144) M.px[(p_h * 5 + si_h) * 16 + c16h] = hl;
   __syncthreads();
   // ---- new conv rows: 0, 1 from history rows 1, 2; 2 + j from token j
@@ -303,7 +339,21 @@ D void core(const Core& A, const u4* part, CoreMem& M, int n, int hv, int tx,
     if (lane == 0) M.sc[2 * w] = qk * (rq * rk);
   }
   __syncthreads();
-  // ---- tokens
+  // ---- records of the accepted rows, then the tokens
+  if (P.nrec)
+    for (int j = 0; j < P.nrec; j++) {
+      const f4* z = M.rec + j * 96;
+#pragma unroll
+      for (int i = 0; i < 2; i++) {
+        float er = ((const float*)z)[256 + v0 + i];
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+          f4 dr = P.S[i][k] * z[32 + s + 8 * k], kr = z[s + 8 * k];
+          P.S[i][k] = f4{fmaf(er, kr.x, dr.x), fmaf(er, kr.y, dr.y),
+                         fmaf(er, kr.z, dr.z), fmaf(er, kr.w, dr.w)};
+        }
+      }
+    }
 #pragma unroll
   for (int t = 0; t < T4; t++) {
     const f4* z = M.sets + t * 160;
@@ -342,11 +392,18 @@ D void core(const Core& A, const u4* part, CoreMem& M, int n, int hv, int tx,
         f4 d = dd[i][k];
         P.S[i][k] = f4{fmaf(er, km[k].x, d.x), fmaf(er, km[k].y, d.y),
                        fmaf(er, km[k].z, d.z), fmaf(er, km[k].w, d.w)};
-        if (P.slots[t] > 0)
+        if ((t == 0 || P.full) && P.slots[t] > 0)
           __builtin_nontemporal_store(P.S[i][k],
                                       dst + (v0 + i) * 32 + s + 8 * k);
       }
-      if (s == 0) M.ob[t * 128 + v0 + i] = o;
+      if (s == 0) {
+        M.ob[t * 128 + v0 + i] = o;
+        if (t && !P.full && P.slots[t] > 0) ((float*)dst)[256 + v0 + i] = er;
+      }
+    }
+    if (t && w == 0 && P.slots[t] > 0) {
+      if (!P.full) dst[lane] = lane < 32 ? z[32 + lane] : z[96 + lane - 32];
+      if (lane == 0 && A.tag) A.tag[P.slots[t] * 12 + hv] = !P.full;
     }
     float tot = wsum(ss * 0.125f);
     if (lane == 0) M.pt[t * 8 + w] = tot;
@@ -552,6 +609,67 @@ __global__ __launch_bounds__(WM * WN * 64,
       core_pre(A, un / 12, un % 12, w, lane, P);
     }
   }
+}
+// Before another kernel reads or writes these requests' states: a record of an
+// accepted row becomes the full state in its own slot; the tags of the four
+// slots go. One launch for all layers of a KV cache group. A workgroup = one
+// request x one head, 4 waves of 32 rows, over the layers.
+struct Fill {
+  const char* state;
+  int* tag;
+};
+__global__ __launch_bounds__(256, 1) void fill(const Fill* __restrict__ F,
+                                               int nl, const char* idx,
+                                               int idx_stride, const char* acc,
+                                               long st_slot) {
+  int n = blockIdx.x, hv = blockIdx.y, tx = threadIdx.x, lane = tx & 63,
+      w = tx >> 6;
+  const int* ix = (const int*)idx + n * idx_stride;
+  int na = ((const int*)acc)[n], seed = na > 1 ? (na < 5 ? na - 1 : 3) : 0;
+  for (int l = blockIdx.z; l < nl; l += gridDim.z) {
+    int* tag = F[l].tag;
+    int sl = ix[seed];
+    bool on = seed && sl > 0 && tag[sl * 12 + hv];
+    __syncthreads();
+    if (on) {
+      const float *b = (const float*)(F[l].state + ix[0] * st_slot +
+                                      (long)hv * 65536),
+                  *rc[3];
+      for (int j = 0; j < 3; j++)
+        rc[j] =
+            (const float*)(F[l].state + ix[j + 1] * st_slot + (long)hv * 65536);
+      int c = lane * 2;
+      float k0[3][2], a0[3][2];
+      for (int j = 0; j < seed; j++)
+        for (int e = 0; e < 2; e++) {
+          k0[j][e] = rc[j][c + e];
+          a0[j][e] = rc[j][128 + c + e];
+        }
+      __shared__ float er[3][128];
+      for (int j = 0; j < seed; j++)
+        if (tx < 128) er[j][tx] = rc[j][256 + tx];
+      asm volatile("" ::: "memory");
+      __syncthreads();  // the record is read before its slot is written
+      float* o = (float*)(F[l].state + sl * st_slot + (long)hv * 65536);
+      for (int r = w * 32; r < w * 32 + 32; r++)
+        for (int e = 0; e < 2; e++) {
+          float x = b[r * 128 + c + e];
+          for (int j = 0; j < seed; j++)
+            x = fmaf(er[j][r], k0[j][e], x * a0[j][e]);
+          o[r * 128 + c + e] = x;
+        }
+    }
+    __syncthreads();
+    if (tx < 4 && ix[tx] > 0) tag[ix[tx] * 12 + hv] = 0;
+    __syncthreads();
+  }
+}
+extern "C" int kda_fill(const void* f, int nl, const void* idx, int idx_stride,
+                        const void* acc, int n, long st_slot, hipStream_t st) {
+  fill<<<dim3(n, 12, nl < 8 ? nl : 8), 256, 0, st>>>(
+      (const Fill*)f, nl, (const char*)idx, idx_stride, (const char*)acc,
+      st_slot);
+  return (int)hipGetLastError();
 }
 extern "C" int kda_in_core(const void* x, int xp, const void* w, void* part,
                            int* ctr, const Core* a, hipStream_t st) {

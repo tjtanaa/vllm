@@ -11,7 +11,7 @@ from vllm import _custom_ops as ops
 from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import divide
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -471,7 +471,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         if core_output is not None:
             return self.o_proj(core_output.flatten(1))[0]
         if projected_qkvgfab is None and self._kda_in_core:
-            joined = kda_in_core.step(self, hidden_states)
+            joined = kda_in_core.step(self, hidden_states, positions)
             if joined is not None:
                 return self.o_proj(joined.flatten(1))[0]
         if projected_qkvgfab is None and self._kda_recover:
@@ -567,6 +567,13 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         # DS layout stores it that way directly; SD layout needs a transpose.
         if not is_conv_state_dim_first():
             conv_state = conv_state.transpose(-1, -2)
+
+        if (
+            self._kda_in_core
+            and num_accepted_tokens is not None
+            and forward_context.cudagraph_runtime_mode != CUDAGraphMode.FULL
+        ):  # with a full graph the metadata builder has done it
+            kda_in_core.fill([recurrent_state], m)
 
         if g1 is None:
             if self._kda_recover:

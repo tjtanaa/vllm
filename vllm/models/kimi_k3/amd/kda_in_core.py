@@ -8,6 +8,18 @@ state slot a token (no RecoverSSM, no KDA ReplaySSM).
 The extension is built with hipcc once (about half a minute; the ranks of a node share
 it). Without a build, and for every other step, `step` returns None and the caller keeps
 the stock path. Off switch: VLLM_KIMI_AKR_KDA_INPROJ_CORE=0.
+
+One state a step: the kernel stores the full recurrent state only behind the first row
+of a request, which is always kept. Rows 2 to 4 leave a record (key, decay, error) in
+their own slot, and the next step applies the records of the accepted rows with the
+same operations. A tag a slot and head says which slots hold a record. Everything else
+that reads a state needs it whole:
+- the copies of the model runner into the next block happen within 8 tokens of a block
+  border; requests within `NEAR` tokens of one store all four states (in the kernel);
+- every step that `run` does not take is preceded by `fill`, which turns the records of
+  the accepted rows into states: from the metadata builder for the steps with a full
+  graph (`before_step`), from `KimiK3DeltaAttention._forward` for the others.
+Off switch: VLLM_KIMI_AKR_KDA_STATE_ONCE=0, read when a graph is captured.
 """
 
 import ctypes
@@ -27,6 +39,9 @@ SOURCE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "kda_in_core.
 _PTRS = ["fbw", "a_log", "dtb", "cw", "cs", "state", "idx", "acc", "nw", "out"]
 _lib = _failed = None
 _work: dict = {}
+_fill: dict = {}
+_tags: dict = {}  # (pointer, slots) of a recurrent state -> int32 [slots * 12]
+NEAR = 16
 
 
 class Core(ctypes.Structure):
@@ -35,6 +50,8 @@ class Core(ctypes.Structure):
         + [("cs_slot", ctypes.c_long), ("st_slot", ctypes.c_long)]
         + [(n, ctypes.c_int) for n in ["cs_pos", "idx_stride", "out_stride", "nseq"]]
         + [("lbc", ctypes.c_float), ("eps", ctypes.c_float)]
+        + [("pos", ctypes.c_void_p), ("psz", ctypes.c_int)]
+        + [("block", ctypes.c_int), ("near", ctypes.c_int), ("tag", ctypes.c_void_p)]
     )
 
 
@@ -124,22 +141,86 @@ def core_args(layer, m, conv_state, state, accepted, out) -> Core:
     )
 
 
-def run(layer, x, m, conv_state, state, accepted, out) -> bool:
+def tags_of(state):
+    """Tags of a recurrent state [slots, 12, 128, 128], None before `make_tags`."""
+    return _tags.get((state.data_ptr(), state.shape[0]))
+
+
+def make_tags(state) -> None:
+    """Not inside a graph capture: the replays would clear the tags."""
+    key = (state.data_ptr(), state.shape[0])
+    if key not in _tags:
+        n = state.shape[0] * 12
+        _tags[key] = torch.zeros(n, dtype=torch.int32, device=state.device)
+
+
+def takes(m, rows) -> bool:
+    """Whether `run` takes a step of `rows` rows with the metadata `m`."""
+    idx = m.spec_state_indices_tensor if m is not None else None
+    return (
+        idx is not None
+        and not m.num_prefills
+        and not m.num_decodes
+        and LO <= rows <= HI
+        and idx.shape[1] == 4
+        and m.uniform_spec_sequence_length == 4
+        and m.num_actual_tokens == 4 * m.num_spec_decodes == rows
+        and idx.dtype == torch.int32
+    )
+
+
+def fill(states, m) -> None:
+    """The records of the accepted rows of `m`'s spec requests become full states, and
+    the tags of their slots go. `states`: recurrent states of one KV cache group."""
+    tab = [
+        (s.data_ptr(), t.data_ptr()) for s in states if (t := tags_of(s)) is not None
+    ]
+    idx, acc = m.spec_state_indices_tensor, m.num_accepted_tokens
+    if not tab or not m.num_spec_decodes or idx is None or acc is None:
+        return
+    if idx.shape[1] != 4:  # other draft counts never leave records
+        return
+    assert idx.dtype == acc.dtype == torch.int32 and _lib is not None
+    key = tuple(tab)
+    if key not in _fill:
+        _fill[key] = torch.tensor(tab, dtype=torch.int64).to(states[0].device)
+    v = ctypes.c_void_p
+    r = _lib.kda_fill(
+        v(_fill[key].data_ptr()),
+        len(tab),
+        v(idx.data_ptr()),
+        idx.stride(0),
+        v(acc.data_ptr()),
+        m.num_spec_decodes,
+        ctypes.c_long(states[0].stride(0) * 4),
+        v(torch.cuda.current_stream().cuda_stream),
+    )
+    if r:
+        raise RuntimeError(f"kda_fill: HIP error {r}")
+
+
+def before_step(layers, m, block_size) -> None:
+    """From the metadata builder of a KV cache group, before each forward."""
+    states = [x.kv_cache[1] for x in layers if getattr(x, "_kda_in_core", False)]
+    if not states or os.environ.get("VLLM_KIMI_AKR_KDA_STATE_ONCE", "1") == "0":
+        return
+    for s in states:
+        make_tags(s)
+    for x in layers:
+        x.kda_block_size = block_size
+    if m.spec_state_indices_tensor is not None and not takes(m, m.num_actual_tokens):
+        fill(states, m)
+
+
+def run(layer, x, m, conv_state, state, accepted, out, positions=None) -> bool:
     """in_proj(x) and the KDA core of a step into `out` [rows, 12, 128]; False: nothing
     was launched. `m`: the step's GDNAttentionMetadata."""
-    idx = m.spec_state_indices_tensor if m is not None else None
     if (
-        idx is None
+        not takes(m, x.shape[0])
         or accepted is None
-        or m.num_prefills
-        or m.num_decodes
-        or not LO <= x.shape[0] <= HI
         or x.dtype != torch.bfloat16
         or x.stride(1) != 1
-        or idx.shape[1] != 4
-        or m.uniform_spec_sequence_length != 4
-        or not m.num_actual_tokens == 4 * m.num_spec_decodes == x.shape[0]
-        or (idx.dtype, accepted.dtype) != (torch.int32, torch.int32)
+        or accepted.dtype != torch.int32
         or (conv_state.dtype, state.dtype) != (torch.bfloat16, torch.float32)
         or conv_state.stride(1) != 1
     ):
@@ -151,6 +232,11 @@ def run(layer, x, m, conv_state, state, accepted, out) -> bool:
         )
     part, ctr = _work[x.device]
     c = core_args(layer, m, conv_state, state, accepted, out)
+    tags = tags_of(state)
+    on = os.environ.get("VLLM_KIMI_AKR_KDA_STATE_ONCE", "1") != "0"
+    if on and tags is not None and positions is not None and positions.dim() == 1:
+        c.pos, c.psz = positions.data_ptr(), positions.element_size() // 4
+        c.block, c.near, c.tag = layer.kda_block_size, NEAR, tags.data_ptr()
     p = lambda t: t.data_ptr()  # noqa: E731
     v = ctypes.c_void_p
     assert _lib is not None
@@ -191,7 +277,7 @@ def spec_metadata(layer) -> Any:
     return m
 
 
-def step(layer, x):
+def step(layer, x, positions=None):
     """The input of o_proj, [rows, 12, 128], when this step ran as one launch, else
     None: nothing was launched and the caller goes on as before."""
     if not isinstance(x, torch.Tensor) or x.dim() != 2 or not LO <= x.shape[0] <= HI:
@@ -202,6 +288,6 @@ def step(layer, x):
     conv, state = layer.kv_cache
     out = torch.empty((x.shape[0], 12, 128), dtype=x.dtype, device=x.device)
     acc = m.num_accepted_tokens
-    if not run(layer, x, m, conv.transpose(-1, -2), state, acc, out):
+    if not run(layer, x, m, conv.transpose(-1, -2), state, acc, out, positions):
         return None
     return out
