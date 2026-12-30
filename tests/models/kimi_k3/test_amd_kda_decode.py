@@ -756,20 +756,26 @@ def test_aiter_spec_decode_matches_triton_chain(
 @requires_aiter_gluon_kda
 @requires_amd_kernels
 @pytest.mark.parametrize(
-    "seq_lens, num_accepted, padding",
+    "num_spec, seq_lens, num_accepted, padding",
     [
-        ([4, 4, 4], [1, 2, 4], 0),
-        ([4, 4, 4], [1, 2, 4], 4),  # token padding of a captured graph size
-        ([4, 2, 1, 4], [4, 1, 1, 3], 0),
+        (3, [4, 4, 4], [1, 2, 4], 0),
+        (3, [4, 4, 4], [1, 2, 4], 4),  # token padding of a captured graph size
+        (3, [4, 2, 1, 4], [4, 1, 1, 3], 0),
+        (4, [5, 5, 5], [1, 3, 5], 0),  # Kimi-K3.1: 4 draft tokens
     ],
 )
 @torch.inference_mode()
 def test_kda_decode_route_matches_stock_layer(
-    dist_init, monkeypatch, seq_lens: list[int], num_accepted: list[int], padding: int
+    dist_init,
+    monkeypatch,
+    num_spec: int,
+    seq_lens: list[int],
+    num_accepted: list[int],
+    padding: int,
 ) -> None:
     """A spec-only step of the layer gives the stock result through the route."""
     from tests.v1.attention.utils import create_vllm_config
-    from vllm.config import CUDAGraphMode, set_current_vllm_config
+    from vllm.config import CUDAGraphMode, SpeculativeConfig, set_current_vllm_config
     from vllm.forward_context import set_forward_context
     from vllm.models.kimi_k3.amd import akr_routes
     from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
@@ -779,6 +785,9 @@ def test_kda_decode_route_matches_stock_layer(
     monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "SD")
     akr_routes.ROUTES.reset()
     vllm_config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B", dtype=DTYPE)
+    vllm_config.speculative_config = SpeculativeConfig(
+        method="suffix", num_speculative_tokens=num_spec
+    )
     prefix = "model.layers.0.self_attn"
     with (
         set_current_vllm_config(vllm_config),
@@ -789,7 +798,7 @@ def test_kda_decode_route_matches_stock_layer(
     akr_routes.ROUTES.reset()
     assert layer.use_akr_decode
 
-    sb = SpecBatch(seq_lens, num_accepted, 12, num_spec=3, seed=5)
+    sb = SpecBatch(seq_lens, num_accepted, 12, num_spec, seed=5)
     torch.manual_seed(6)
     for param in layer.parameters():
         param.normal_(std=0.1)
@@ -808,7 +817,7 @@ def test_kda_decode_route_matches_stock_layer(
         spec_state_indices_tensor=sb.state_indices,
         spec_sequence_masks=torch.ones(num_reqs, dtype=torch.bool, device="cuda"),
         num_accepted_tokens=sb.num_accepted_tokens,
-        uniform_spec_sequence_length=4 if set(seq_lens) == {4} else None,
+        uniform_spec_sequence_length=seq_lens[0] if len(set(seq_lens)) == 1 else None,
     )
     hidden_states = torch.randn(num_tokens + padding, 256, device="cuda", dtype=DTYPE)
     served = []
