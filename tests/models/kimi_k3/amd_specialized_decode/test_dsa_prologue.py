@@ -253,7 +253,7 @@ def _state():
 
 
 @needs_gfx950
-@pytest.mark.parametrize("S", [1, 4, 8, 16])
+@pytest.mark.parametrize("S", [1, 4, 6, 8, 16])
 @torch.inference_mode()
 def test_d1a_matches_vllm_ops(S: int) -> None:
     """P1 + P2."""
@@ -444,7 +444,7 @@ def _opts_tested():
 
 
 @needs_gfx950
-@pytest.mark.parametrize("S", [1, 8, 12, 16])
+@pytest.mark.parametrize("S", [1, 6, 8, 12, 16])
 @torch.inference_mode()
 def test_d1a_opts_bit_equal(S: int) -> None:
     """Every DsaPreBuild.opt build (and the default) writes what opt 0 writes,
@@ -463,7 +463,7 @@ def test_d1a_opts_bit_equal(S: int) -> None:
 
 
 @needs_gfx950
-@pytest.mark.parametrize("S", [1, 4, 8, 16])
+@pytest.mark.parametrize("S", [1, 4, 6, 8, 16])
 @torch.inference_mode()
 def test_d1a_indexer_prep(S: int) -> None:
     """P4."""

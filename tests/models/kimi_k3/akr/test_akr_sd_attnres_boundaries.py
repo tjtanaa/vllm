@@ -230,6 +230,8 @@ STEPS = {
     "wide_dsa": frozenset(range(1, N_LAYERS)),
     # VLLM_KIMI_SD_WIDE_LAYERS=1,2,5,6 (debugging): the other KDA layers vLLM's
     "wide_layers": frozenset({1, 2, 5, 6}),
+    # VLLM_KIMI_SD_LAYERS=dsa: DsaM1Layer between vLLM's KDA layers
+    "dsa_only": DSA,
 }
 
 
@@ -286,7 +288,7 @@ def test_unserved_wide_dsa_layer_reduces_inside(log):
     assert dsa_calls == [(i, False, False) for i in sorted(DSA)]
 
 
-@pytest.mark.parametrize("name", ["fallback", "wide"])
+@pytest.mark.parametrize("name", ["fallback", "wide", "dsa_only"])
 def test_aux_hidden_states_get_the_reduced_sum(log, name):
     """DSpark capture points: the captured stream adds the reduced delta even where
     the next layer still gets the partial."""

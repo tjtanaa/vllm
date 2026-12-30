@@ -1306,6 +1306,69 @@ def test_dsa_layers_use_dsa_m1_when_eligible(monkeypatch):
     assert decode._dsa_widths([4], (128,)) == []
 
 
+class _FakeKernel:
+    def __init__(self, layer, runner, width):
+        self.layer, self.width = layer, width
+        self.first = layer.layer_idx == runner.first_layer
+
+    def builds(self):
+        return {(type(self).__name__, self.width)}
+
+
+@pytest.mark.parametrize("dsa_only", [False, True])
+def test_dsa_only_leaves_the_kda_layers_to_vllm(monkeypatch, dsa_only):
+    """VLLM_KIMI_SD_LAYERS=dsa: kernels, builds and the epoch bump for the DSA
+    layers alone; prepare_kv still finds every KDA layer's states."""
+    whole = type("Whole", (_FakeKernel,), {})
+    dsa = type("Dsa", (_FakeKernel,), {"key": None})
+    compiled: list = []
+    group = SimpleNamespace(cpu_group=None, world_size=1, rank_in_group=0)
+    kinds = {i: FFN if i % 4 == 3 else WHOLE for i in range(1, 9)}
+    layers = [
+        SimpleNamespace(layer_idx=i, self_attn=SimpleNamespace(prefix=f"l{i}"))
+        for i in range(9)
+    ]
+    backbone = SimpleNamespace(
+        config=SimpleNamespace(dsa_config={}),
+        start_layer=0,
+        end_layer=9,
+        layers=layers,
+        parameters=lambda: iter([torch.zeros(1)]),
+    )
+    runner = SimpleNamespace(dcp=1, rank=0, health=torch.zeros(64))
+    for name, value in {
+        "get_tp_group": lambda: group,
+        "get_dcp_group": lambda: group,
+        "weight_reasons": lambda b: [],
+        "agree": lambda *a: None,
+        "layer_kinds": lambda c: kinds,
+        "MonoRunner": lambda device, m1: runner,
+        "WholeLayer": whole,
+        "DsaM1Layer": dsa,
+        "MlaOpsLayer": dsa,
+        "compile_build": compiled.append,
+        "install_runs": lambda decode, kinds: None,
+        "FailStop": lambda *a: None,
+        "m1c_at": lambda *a: False,
+    }.items():
+        monkeypatch.setattr(decode_mod, name, value)
+    monkeypatch.setattr(SpecializedDecode, "_dsa_widths", lambda self, f, w: [])
+    monkeypatch.setenv("VLLM_KIMI_SD_LAYERS", "dsa" if dsa_only else "all")
+    config = DecodeConfig(q=6, m1=False, interleave=1, max_num_seqs=1, wide=())
+    decode = SpecializedDecode(backbone, config)
+    served = [3, 7] if dsa_only else list(range(1, 9))
+    assert list(decode.kernels[6]) == served
+    assert [i for i, k in decode.kernels[6].items() if k.first] == served[:1]
+    assert {n for n, _ in compiled} == ({"Dsa"} if dsa_only else {"Dsa", "Whole"})
+    assert [k.layer.layer_idx for k in decode.kda] == [1, 2, 4, 5, 6, 8]
+
+
+def test_dsa_only_refuses_what_it_does_not_know(monkeypatch):
+    monkeypatch.setenv("VLLM_KIMI_SD_LAYERS", "kda")
+    with pytest.raises(ValueError, match="all or dsa"):
+        decode_mod.dsa_only()
+
+
 def test_dsa_refusal_auto_falls_back_explicit_raises(monkeypatch):
     """A rank's reasons (here another rank's): auto runs vLLM's ops, split
     raises at startup."""

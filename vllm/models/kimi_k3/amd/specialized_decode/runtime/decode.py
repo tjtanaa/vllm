@@ -72,6 +72,17 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime.wide import (
 
 logger = init_logger(__name__)
 
+
+def dsa_only() -> bool:
+    """``VLLM_KIMI_SD_LAYERS``: ``all`` (default), or ``dsa``: only the DSA layers
+    run the specialized kernels, the KDA layers vLLM's (with their amd_kernels
+    routes). The model's layer loop reduces a TP partial before a kernel."""
+    value = os.environ.get("VLLM_KIMI_SD_LAYERS", "all").strip().lower()
+    if value not in ("all", "dsa"):
+        raise ValueError(f"VLLM_KIMI_SD_LAYERS={value!r}: all or dsa")
+    return value == "dsa"
+
+
 Kernel = (
     WholeLayer
     | FfnLayer
@@ -198,7 +209,14 @@ class SpecializedDecode:
         runner = self.runner = MonoRunner(next(backbone.parameters()).device, m1=m1)
         runner.num_spec = config.q - 1
         runner.interleave = config.interleave
-        runner.first_layer = min(kinds)
+        only_dsa = dsa_only()
+        if only_dsa and (not ffn or not dsa_model(backbone.config) or config.wide):
+            raise ValueError(
+                "VLLM_KIMI_SD_LAYERS=dsa needs a model with DSA layers and no wide "
+                "steps (VLLM_KIMI_SD_WIDE=0)"
+            )
+        # the first kernel of a step bumps the epoch
+        runner.first_layer = min(ffn) if only_dsa else min(kinds)
         whole = [i for i, kind in kinds.items() if kind == WHOLE]
         runner.kda_prefix = backbone.layers[whole[0]].self_attn.prefix
         if m1:
@@ -232,6 +250,16 @@ class SpecializedDecode:
             k for k in self.kernels[config.widths[0]].values()
             if isinstance(k, WholeLayer)
         ]  # fmt: skip
+        if only_dsa:
+            # self.kda stays: prepare_kv checks and binds the states by it
+            for w in config.widths:
+                self.kernels[w] = {i: self.kernels[w][i] for i in ffn}
+            logger.info(
+                "Kimi-K3 specialized decode: DSA layers only (%d), %d KDA layers run "
+                "vLLM's path (VLLM_KIMI_SD_LAYERS=dsa)",
+                len(ffn),
+                len(whole),
+            )
         # Kimi-K3.1 steps past MAX_ROWS: the KDA layers' wide launches, the DSA
         # layers dsa_front + K2 between them at the VLLM_KIMI_SD_WIDE_DSA widths
         # (else vLLM's), the other layers vLLM's
