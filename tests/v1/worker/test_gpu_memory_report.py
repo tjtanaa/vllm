@@ -31,6 +31,10 @@ def test_gpu_memory_report(monkeypatch) -> None:
     )
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda: 16 * GIB)
     monkeypatch.setattr(torch.accelerator, "max_memory_reserved", lambda: 17 * GIB)
+    monkeypatch.setattr(torch.accelerator, "max_memory_allocated", lambda: 14 * GIB)
+    monkeypatch.setattr(
+        torch.accelerator, "memory_stats", lambda: {"num_alloc_retries": 2}
+    )
     monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", lambda: 0.5)
     report = Worker.gpu_memory_report(SimpleNamespace(rank=3))  # type: ignore[arg-type]
     assert report == pytest.approx(
@@ -44,5 +48,7 @@ def test_gpu_memory_report(monkeypatch) -> None:
             free_pieces=2.25,
             graph_free_pieces=3,
             device_free=9,
+            peak_live=14,
+            alloc_retries=2,
         )
     )

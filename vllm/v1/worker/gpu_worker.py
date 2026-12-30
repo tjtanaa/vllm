@@ -987,8 +987,14 @@ class Worker(WorkerBase):
             free_pieces=sum(idle[True]),
             graph_free_pieces=sum(idle[False]),
             device_free=free,
+            # The most that was live at once since the start: what steps need.
+            peak_live=torch.accelerator.max_memory_allocated(),
         )
-        return {"rank": self.rank} | {k: v / gib for k, v in report.items()}
+        # How often torch reached its cap and had to empty its cache for a tensor.
+        retries = torch.accelerator.memory_stats().get("num_alloc_retries", 0)
+        return {"rank": self.rank, "alloc_retries": retries} | {
+            k: v / gib for k, v in report.items()
+        }
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:

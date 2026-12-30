@@ -223,6 +223,8 @@ def _cap_allocator_headroom() -> None:
         )
     frac = max(0.0, min(1.0, cap / total))
     torch.cuda.set_per_process_memory_fraction(frac)
+    # From here on the peaks are those of steps, not of loading and capture.
+    torch.accelerator.reset_peak_memory_stats()
     logger.info(
         "Allocator headroom: torch capped at %.2f GiB (fraction %.4f); "
         "reserved %.2f, non-torch %.2f, free %.2f GiB, headroom %.1f GiB",
