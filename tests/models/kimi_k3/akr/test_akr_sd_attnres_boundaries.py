@@ -101,6 +101,7 @@ def _fake_layer(idx: int, fused_ar: bool):
         post_attention_layernorm=None,
         _akr_attn_deferred=fused_ar,
         _akr_mlp_deferred=fused_ar and idx > 0,
+        _kda_entry_flag=0,
         _akr_prev_deferred=fused_ar and idx > 1,
     )
     # o_proj / the MoE return a partial when deferred (reduce_results=False,
