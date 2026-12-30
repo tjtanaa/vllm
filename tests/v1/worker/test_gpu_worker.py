@@ -1414,6 +1414,7 @@ def test_release_and_recapture_cuda_graphs(monkeypatch):
     )
     runner = SimpleNamespace(
         cudagraph_manager=manager,
+        model_state=SimpleNamespace(supports_mm_inputs=False),
         speculator=None,
         get_model=lambda: object(),
         max_num_tokens=8,
@@ -1432,7 +1433,13 @@ def test_release_and_recapture_cuda_graphs(monkeypatch):
     monkeypatch.setattr(
         gpu_worker, "reset_compile_wrapper", lambda model: calls.append("reset_wrapper")
     )
-    monkeypatch.setattr(gpu_worker.torch.accelerator, "synchronize", lambda: None)
+    # Old compiled kernels leave GPU memory only once Inductor forgets them.
+    monkeypatch.setattr(
+        gpu_worker.PyCodeCache, "cache_clear", lambda: calls.append("forget")
+    )
+    monkeypatch.setattr(
+        gpu_worker.torch.accelerator, "synchronize", lambda: calls.append("wait")
+    )
     monkeypatch.setattr(gpu_worker.torch.accelerator, "empty_cache", lambda: None)
     monkeypatch.setattr(
         gpu_worker, "preserve_serving_state", lambda runner: nullcontext()
@@ -1448,7 +1455,10 @@ def test_release_and_recapture_cuda_graphs(monkeypatch):
     )
 
     gpu_worker.Worker.release_cuda_graphs(fake)
-    assert calls == ["release", "clear", "clear", "reset", "reset_wrapper"]
+    assert calls == [
+        *("wait", "release", "clear", "clear"),
+        *("reset", "forget", "reset_wrapper"),
+    ]
     assert manager.pool is new_pool  # re-capture goes into the fresh pool
 
     calls.clear()

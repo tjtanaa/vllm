@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
+from torch._inductor.codecache import PyCodeCache
 from torch.distributed import ReduceOp
 
 import vllm.envs as envs
@@ -1199,6 +1200,8 @@ class Worker(WorkerBase):
         them. Both raise `RuntimeError` while the extensible KV cache is on.
         """
         _refuse_extensible_kv_cache(self.cache_config)
+        # The GPU may still run the graphs and the compiled kernels freed below.
+        torch.accelerator.synchronize()
         runner = self.model_runner
         manager = runner.cudagraph_manager
         if manager is not None:
@@ -1215,13 +1218,15 @@ class Worker(WorkerBase):
         BreakableCUDAGraphWrapper.clear_all_graphs()
 
         torch.compiler.reset()
+        # The reset keeps every module Inductor ever loaded. Their kernels stay in
+        # GPU memory, 2 MiB each on ROCm, and each re-capture compiles new ones.
+        PyCodeCache.cache_clear()
         with set_current_vllm_config(self.vllm_config):
             reset_compile_wrapper(runner.get_model())
             if draft_model := getattr(speculator, "model", None):
                 reset_compile_wrapper(draft_model)
 
         gc.collect()
-        torch.accelerator.synchronize()
         torch.accelerator.empty_cache()
 
         # Libraries may keep capture-time tensors alive after their graphs are
