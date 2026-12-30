@@ -63,6 +63,8 @@ def test_k3_kda_forward_returns_output_projection_storage() -> None:
         in_proj_qkvgfab=_TupleProjection(torch.randn(4, 20)),
         f_b_proj=_TupleProjection(torch.randn(4, 4)),
         o_proj=_TupleProjection(projected),
+        use_akr_decode=False,
+        _project_gate=lambda f_a: f_a,
         _forward=fill_core_output,
     )
 

@@ -2,13 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The ROCm fused KDA decode kernels must match the Triton chain they replace.
 
-Two fused paths fold the packed causal conv1d update, the gated delta-rule
+Three fused paths fold the packed causal conv1d update, the gated delta-rule
 recurrence and the gated output RMSNorm into one launch, updating the conv
 state and the recurrent state in place:
 
-* the vLLM HIP kernel `ops.fused_kda_decode` (gfx942 / gfx950), and
+* the vLLM HIP kernel `ops.fused_kda_decode` (gfx942 / gfx950),
 * AITER's Gluon kernels behind `rocm_aiter_ops` (CDNA4+): the packed
-  non-spec decode and the speculative-decode `fused_recurrent_kda`.
+  non-spec decode and the speculative-decode `fused_recurrent_kda`, and
+* the `kda_decode` route's amd_kernels kernel (gfx950), which also runs f_b.
 
 Every output of each is compared against the unfused path the AMD layer falls
 back to, with the argument layout the layer itself uses.
@@ -45,6 +46,17 @@ pytestmark = pytest.mark.skipif(
 requires_hip_kernel_arch = pytest.mark.skipif(
     not _hip_kernel_arch(),
     reason="The fused KDA decode kernel is only built for gfx942 / gfx950",
+)
+
+
+def _amd_kernels_available() -> bool:
+    from vllm.model_executor.amd_kernels_routes import available
+
+    return available()
+
+
+requires_amd_kernels = pytest.mark.skipif(
+    not _amd_kernels_available(), reason="Needs gfx950 with amd-kernels installed"
 )
 requires_aiter_gluon_kda = pytest.mark.skipif(
     not _aiter_gluon_kda_available(),
@@ -336,6 +348,23 @@ def test_fused_kda_decode_skips_null_block_padding() -> None:
     torch.testing.assert_close(actual_state, expected_state, atol=2e-3, rtol=2e-3)
 
 
+def _layer_config():
+    from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
+
+    return KimiLinearConfig(
+        hidden_size=256,
+        linear_attn_config={
+            "kda_layers": [1],
+            "full_attn_layers": [],
+            "head_dim": HEAD_DIM,
+            "num_heads": 12,
+            "short_conv_kernel_size": CONV_WIDTH,
+            "use_full_rank_gate": True,
+            "gate_lower_bound": GATE_LOWER_BOUND,
+        },
+    )
+
+
 @requires_hip_kernel_arch
 @pytest.mark.parametrize("state_dtype", ["float32", "bfloat16"])
 @pytest.mark.parametrize("aiter_available", [False, True])
@@ -358,7 +387,6 @@ def test_decode_weights_staged_after_loading(
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
     from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
     from vllm.models.kimi_k3.amd.ops.kda_chunk import is_fused_kda_chunk_supported
-    from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
     monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "SD")
     monkeypatch.setattr(
@@ -367,23 +395,11 @@ def test_decode_weights_staged_after_loading(
     monkeypatch.setattr(
         rocm_aiter_ops, "is_kda_gluon_prefill_available", lambda: aiter_available
     )
-    config = KimiLinearConfig(
-        hidden_size=256,
-        linear_attn_config={
-            "kda_layers": [1],
-            "full_attn_layers": [],
-            "head_dim": HEAD_DIM,
-            "num_heads": 12,
-            "short_conv_kernel_size": CONV_WIDTH,
-            "use_full_rank_gate": True,
-            "gate_lower_bound": GATE_LOWER_BOUND,
-        },
-    )
     vllm_config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B", dtype=DTYPE)
     vllm_config.cache_config.mamba_ssm_cache_dtype = state_dtype
     with set_current_vllm_config(vllm_config), torch.device("cuda"):
         layer = KimiK3DeltaAttention(
-            config, vllm_config, prefix="model.layers.0.self_attn"
+            _layer_config(), vllm_config, prefix="model.layers.0.self_attn"
         )
     use_aiter = aiter_available and state_dtype == "float32"
     assert layer.use_aiter_decode == use_aiter
@@ -735,3 +751,87 @@ def test_aiter_spec_decode_matches_triton_chain(
     torch.testing.assert_close(
         actual_state[untouched], sb.inp.recurrent_state[untouched], atol=0, rtol=0
     )
+
+
+@requires_aiter_gluon_kda
+@requires_amd_kernels
+@pytest.mark.parametrize(
+    "seq_lens, num_accepted, padding",
+    [
+        ([4, 4, 4], [1, 2, 4], 0),
+        ([4, 4, 4], [1, 2, 4], 4),  # token padding of a captured graph size
+        ([4, 2, 1, 4], [4, 1, 1, 3], 0),
+    ],
+)
+@torch.inference_mode()
+def test_kda_decode_route_matches_stock_layer(
+    dist_init, monkeypatch, seq_lens: list[int], num_accepted: list[int], padding: int
+) -> None:
+    """A spec-only step of the layer gives the stock result through the route."""
+    from tests.v1.attention.utils import create_vllm_config
+    from vllm.config import set_current_vllm_config
+    from vllm.forward_context import set_forward_context
+    from vllm.models.kimi_k3.amd import akr_routes
+    from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "SD")
+    akr_routes.ROUTES.reset()
+    vllm_config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B", dtype=DTYPE)
+    prefix = "model.layers.0.self_attn"
+    with (
+        set_current_vllm_config(vllm_config),
+        torch.device("cuda"),
+        set_default_torch_dtype(DTYPE),
+    ):
+        layer = KimiK3DeltaAttention(_layer_config(), vllm_config, prefix=prefix)
+    akr_routes.ROUTES.reset()
+    assert layer.use_akr_decode
+
+    sb = SpecBatch(seq_lens, num_accepted, 12, num_spec=3, seed=5)
+    torch.manual_seed(6)
+    for param in layer.parameters():
+        param.normal_(std=0.1)
+    layer.o_norm.weight.add_(1)
+    layer.process_weights_after_loading()
+    num_tokens, num_reqs = sum(seq_lens), len(seq_lens)
+    metadata = GDNAttentionMetadata(
+        num_prefills=0,
+        num_prefill_tokens=0,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=num_reqs,
+        num_spec_decode_tokens=num_tokens,
+        num_actual_tokens=num_tokens,
+        spec_query_start_loc=sb.query_start_loc,
+        spec_state_indices_tensor=sb.state_indices,
+        spec_sequence_masks=torch.ones(num_reqs, dtype=torch.bool, device="cuda"),
+        num_accepted_tokens=sb.num_accepted_tokens,
+        uniform_spec_sequence_length=4 if set(seq_lens) == {4} else None,
+    )
+    hidden_states = torch.randn(num_tokens + padding, 256, device="cuda", dtype=DTYPE)
+    served = []
+    route = akr_routes.kda_decode
+
+    def record(*args):
+        served.append(route(*args))
+        return served[-1]
+
+    monkeypatch.setattr(akr_routes, "kda_decode", record)
+
+    def run(use_route: bool):
+        layer.use_akr_decode = use_route
+        states = (sb.inp.conv_state.clone(), sb.inp.recurrent_state.clone())
+        layer.kv_cache = states
+        with set_forward_context({prefix: metadata}, vllm_config):
+            out = layer(hidden_states, torch.arange(num_tokens, device="cuda"))
+        return out[:num_tokens], *states
+
+    expected_out, expected_conv, expected_state = run(use_route=False)
+    actual_out, actual_conv, actual_state = run(use_route=True)
+
+    assert served == [True]
+    torch.testing.assert_close(actual_conv, expected_conv, atol=0, rtol=0)
+    torch.testing.assert_close(actual_state, expected_state, atol=2e-3, rtol=3e-2)
+    torch.testing.assert_close(actual_out, expected_out, atol=3e-2, rtol=3e-2)

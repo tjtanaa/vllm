@@ -43,6 +43,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.kimi_k3.amd import akr_routes
 from vllm.models.kimi_k3.amd.kda_metadata import (
     PREFILL_CONV_BLOCK_M,
     KimiK3ROCmKDABackend,
@@ -309,6 +310,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             quant_config=self.quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        self.use_akr_decode = akr_routes.kda_decode_on(self)
 
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -358,9 +360,9 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         projected = projected_qkvgfab.split(split_sizes, dim=-1)
         mixed_qkv, g_proj_states, f_a, beta = projected[:4]
 
-        g1 = self.f_b_proj(f_a)[0]
+        # Route `kda_decode` runs f_b in its own launch.
+        g1 = None if self.use_akr_decode else self._project_gate(f_a)
         beta = beta.unsqueeze(0)
-        g1 = rearrange(g1, "n (h d) -> 1 n h d", d=self.head_dim)
         g2 = rearrange(g_proj_states, "... (h d) -> ... h d", d=self.head_dim)
 
         core_attn_out = torch.empty(
@@ -375,18 +377,25 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             g2=g2,
             beta=beta,
             core_attn_out=core_attn_out,
+            projected_qkvgfab=projected_qkvgfab,
+            f_a=f_a,
         )
         core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
         return self.o_proj(core_attn_out)[0]
+
+    def _project_gate(self, f_a: torch.Tensor) -> torch.Tensor:
+        return rearrange(self.f_b_proj(f_a)[0], "n (h d) -> 1 n h d", d=self.head_dim)
 
     @eager_break_during_capture
     def _forward(
         self,
         mixed_qkv: torch.Tensor,
-        g1: torch.Tensor,
+        g1: torch.Tensor | None,
         g2: torch.Tensor,
         beta: torch.Tensor,
         core_attn_out: torch.Tensor,
+        projected_qkvgfab: torch.Tensor,
+        f_a: torch.Tensor,
     ) -> None:
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
@@ -411,7 +420,6 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         num_accepted_tokens = m.num_accepted_tokens
         num_actual_tokens = m.num_actual_tokens
         mixed_qkv = mixed_qkv[:num_actual_tokens]
-        g1 = g1[:, :num_actual_tokens]
         beta = beta[:, :num_actual_tokens]
 
         constant_caches = self.kv_cache
@@ -421,6 +429,24 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         # DS layout stores it that way directly; SD layout needs a transpose.
         if not is_conv_state_dim_first():
             conv_state = conv_state.transpose(-1, -2)
+
+        if g1 is None:
+            if (
+                spec_sequence_masks is not None
+                and m.num_prefills == 0
+                and m.num_decodes == 0
+                and akr_routes.kda_decode(
+                    self,
+                    projected_qkvgfab,
+                    conv_state,
+                    recurrent_state,
+                    m,
+                    core_attn_out[0],
+                )
+            ):
+                return
+            g1 = self._project_gate(f_a)
+        g1 = g1[:, :num_actual_tokens]
 
         # The packed DSA block row gives state slots a fractional-row pitch.
         # Older AITER versions address states by whole rows and cannot take

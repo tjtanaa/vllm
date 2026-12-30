@@ -11,8 +11,8 @@ This page covers DeepSeek-V4.1-Flash served with data and expert parallelism on
 8 GPUs (DEP8: `--data-parallel-size 8 --tensor-parallel-size 1
 --enable-expert-parallel --moe-backend aiter_mega_moe`). Each model that uses
 amd-kernels declares its own routes; a model reads only its own.
-[Amazon Ergo](#ergo-tp8--ep8) served with TP8 + EP8 has its own routes,
-listed at the end.
+[Amazon Ergo](#ergo-tp8--ep8) served with TP8 + EP8 and
+[Kimi-K3](#kimi-k3-tp8) served with TP8 have their own routes, listed at the end.
 
 ## Requirements and defaults
 
@@ -127,3 +127,12 @@ Every route checks its amd-kernels entry's blocker and runs the stock path
 # Ergo with every route except the sharded draft Markov chain
 --kernel-config '{"amd_kernels": {"disabled_routes": ["ergo_draft_markov_sharded"]}}'
 ```
+
+## Kimi-K3 (TP8)
+
+Kimi-K3 and Kimi-K3.1 on 8 x MI355X with `--tensor-parallel-size 8`. The routes
+are declared in `vllm/models/kimi_k3/amd/akr_routes.py`.
+
+| Route | Replaces | Rows |
+| --- | --- | --- |
+| `kda_decode` | KDA speculative decode: the `f_b` GEMM, then AITER's fused convolution, recurrence and gated norm, in one launch | speculative decode steps with up to 8 tokens per request |
