@@ -16,7 +16,7 @@ import torch
 
 from vllm.models.kimi_k3.amd import kda_in_core, kda_six_rows
 
-KS, TILES, EXTRA, STRIDE = 5, 50, 6, 1088
+KS, TILES, STRIDE = 5, 50, 1088
 OVER = 2**31 // KS  # this launch, counted from 0, is the first one past the end
 # One chunk of every seventh tile stores its partial sums late.
 AT = 'asm volatile("s_nop 15\\n\\ts_nop 15");\n'
@@ -30,10 +30,11 @@ def _counters(launches: int, device) -> torch.Tensor:
     """As after that many launches."""
     c = torch.zeros(256 * STRIDE, dtype=torch.int32)
     arrived = (launches * KS + 2**31) % 2**32 - 2**31
-    c[KS * 32 :: STRIDE][:TILES] = arrived
+    for word in (KS * 32, 544, 576):  # arrived in kda_in_core; started, arrived
+        c[word::STRIDE][:TILES] = arrived
+    c[512::STRIDE] = launches  # of each workgroup
     started = c.view(torch.int64)
     started[250 * STRIDE // 2] = launches * TILES * KS
-    started[254 * STRIDE // 2] = launches * EXTRA
     return c.to(device)
 
 

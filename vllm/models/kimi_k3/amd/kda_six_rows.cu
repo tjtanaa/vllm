@@ -21,20 +21,25 @@
 //  1. every product workgroup counts itself in at its start (`started`) and
 //  makes its product without waiting for anybody;
 //  2. then it stays only if all product workgroups of the launch have started;
-//  if they have not within LIM it leaves and frees its compute unit;
+//  if they have not within its time limit it leaves and frees its unit;
 //  3. core units are drawn by ticket, so one that left took no work along. The
 //  last product workgroup to start sees the full count and stays;
 //  4. who draws a unit waits only for products of started workgroups, and those
 //  finish by 1. The extra workgroups are never waited for.
-// ctr (int32 words, zeroed once, never reset): tile t * 1088 + 160 arrivals;
-// STARTW, EXW started (int64); TICKW tickets (int64): launch << 20 | next
+// ctr (int32 words, zeroed once, never reset): workgroup id * 1088 + OWNW its
+// launches; tile t * 1088 + STW started, + ARW arrived, KS a launch; TKW
+// tickets (int64) of 8 launches in turn, set to 0 four launches ahead. All
+// workgroups adding to one word would wait about 20 ns each. Only differences
+// of the int32 words count, as unsigned: they pass 2^31.
 #include <hip/hip_runtime.h>
 typedef __attribute__((ext_vector_type(4))) unsigned u4;
 typedef __attribute__((ext_vector_type(4))) float f4;
 typedef __attribute__((ext_vector_type(8))) __bf16 b8;
 #define D static __device__ __forceinline__
-constexpr int STARTW = 250 * 1088, TICKW = 252 * 1088, EXW = 254 * 1088;
-constexpr unsigned LIM = 1000;  // of 100 MHz
+constexpr int OWNW = 512, STW = 544, ARW = 576, TKW = 252 * 1088 + 640;
+// of 100 MHz: 1 us, and 1 us more a workgroup of an XCD, so that they leave one
+// after the other and the late workgroup meets some that still wait
+constexpr unsigned LIM = 100;
 constexpr int KK = 7168, NN = 6288;
 template <int N>
 D void vm() {
@@ -488,11 +493,19 @@ __global__ __launch_bounds__(WM * WN * 64,
       c = y % KS;
     }
   }  // the chunks of a tile on one XCD
-  long gen = 0;
-  if (tx == 0)
-    gen = __hip_atomic_fetch_add((long*)(ctr + (extra ? EXW : STARTW)), 1L,
-                                 __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) /
-          (extra ? EX : NT * KS);
+  int gen = 0;
+  if (tx == 0) {
+    int* ow = ctr + id * 1088 + OWNW;
+    gen = __hip_atomic_load(ow, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    __hip_atomic_store(ow, (int)((unsigned)gen + 1u), __ATOMIC_RELAXED,
+                       __HIP_MEMORY_SCOPE_AGENT);
+    if (!extra)
+      __hip_atomic_fetch_add(ctr + t * 1088 + STW, 1, __ATOMIC_RELAXED,
+                             __HIP_MEMORY_SCOPE_AGENT);
+    if (id == 0)
+      __hip_atomic_store((long*)(ctr + TKW) + 16 * ((gen + 4) & 7), 0L,
+                         __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+  }
   if (!extra) {
     int k0 = 112 * c / KS, ns = 112 * (c + 1) / KS - k0, c0 = t * NC * 16;
     const char *xs = X + k0 * 128, *ws = W + k0 * 128;
@@ -568,13 +581,10 @@ __global__ __launch_bounds__(WM * WN * 64,
            (u4)C[r][u]);
   }
   constexpr int PW = MU * NC * 64;
-  long sv = 0;
-  if (tx == 0) {
-    __hip_atomic_fetch_max((long*)(ctr + TICKW), gen << 20, __ATOMIC_RELAXED,
+  int sv = 0;
+  if (tx < NT)
+    sv = __hip_atomic_load(ctr + tx * 1088 + STW, __ATOMIC_RELAXED,
                            __HIP_MEMORY_SCOPE_AGENT);
-    sv = __hip_atomic_load((long*)(ctr + STARTW), __ATOMIC_RELAXED,
-                           __HIP_MEMORY_SCOPE_AGENT);
-  }
   vm<0>();
   __syncthreads();
   {
@@ -583,32 +593,38 @@ __global__ __launch_bounds__(WM * WN * 64,
     Pre<Q> P;
     static_assert(sizeof(CoreMem<Q>) <= sizeof(L));
     CoreMem<Q>& M = *(CoreMem<Q>*)L;
-    long* tk = (long*)(ctr + TICKW);
+    if (tx == 0) L[1].x = (unsigned)gen;
+    __syncthreads();
+    const int gn = (int)uni(L[1].x);
+    __syncthreads();
+    long* tk = (long*)(ctr + TKW) + 16 * (gn & 7);
     // ticket -> first unit: tickets below S0 are chains of whole rounds (unit,
     // unit + T, ..), then the units left over; TT and above: none
     auto unit = [&](int v) { return v < S0 ? v : v < TT ? S + v - S0 : -1; };
-    if (tx == 0) {
-      if (!extra)
-        __hip_atomic_fetch_add(ctr + t * 1088 + KS * 32, 1, __ATOMIC_RELAXED,
+    if (wv == 0) {
+      if (tx == 0 && !extra)
+        __hip_atomic_fetch_add(ctr + t * 1088 + ARW, 1, __ATOMIC_RELAXED,
                                __HIP_MEMORY_SCOPE_AGENT);
       unsigned long t0 = __builtin_amdgcn_s_memrealtime();
       bool all = true;
-      while (sv < (gen + 1) * (NT * KS)) {  // nobody waits for the extra groups
-        if (__builtin_amdgcn_s_memrealtime() - t0 > LIM) {
+      while (
+          any_(tx < NT && (int)((unsigned)sv - ((unsigned)gn + 1u) * KS) < 0)) {
+        if (__builtin_amdgcn_s_memrealtime() - t0 > LIM * (1u + (id >> 3))) {
           all = false;
           break;
         }
         __builtin_amdgcn_s_sleep(4);
-        sv = __hip_atomic_load((long*)(ctr + STARTW), __ATOMIC_RELAXED,
-                               __HIP_MEMORY_SCOPE_AGENT);
+        if (tx < NT)
+          sv = __hip_atomic_load(ctr + tx * 1088 + STW, __ATOMIC_RELAXED,
+                                 __HIP_MEMORY_SCOPE_AGENT);
       }
-      int v = TT;
-      if (all) {
-        v = (int)(__hip_atomic_fetch_add(tk, 1L, __ATOMIC_RELAXED,
-                                         __HIP_MEMORY_SCOPE_AGENT) -
-                  (gen << 20));
+      if (tx == 0) {
+        int v = TT;
+        if (all)
+          v = (int)__hip_atomic_fetch_add(tk, 1L, __ATOMIC_RELAXED,
+                                          __HIP_MEMORY_SCOPE_AGENT);
+        L[0] = u4{((unsigned)gn + 1u) * KS, (unsigned)unit(v), 0, 0};
       }
-      L[0] = u4{(unsigned)(int)((gen + 1) * KS), (unsigned)unit(v), 0, 0};
     }
     __syncthreads();
     int goal = (int)L[0].x, un = (int)L[0].y;
@@ -621,11 +637,10 @@ __global__ __launch_bounds__(WM * WN * 64,
       // tiles 48 and 49 (gate, b) serve every unit: seen once
       if (tx < (first ? 6 : 4))
         // unsigned: the counters pass 2^31 after 2^31 / KS launches
-        while (
-            (int)((unsigned)__hip_atomic_load(
-                      ctr + (tx < 4 ? tx * 12 + hv : 44 + tx) * 1088 + KS * 32,
-                      __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) -
-                  (unsigned)goal) < 0)
+        while ((int)((unsigned)__hip_atomic_load(
+                         ctr + (tx < 4 ? tx * 12 + hv : 44 + tx) * 1088 + ARW,
+                         __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) -
+                     (unsigned)goal) < 0)
           __builtin_amdgcn_s_sleep(8);
       __syncthreads();
       first = false;
@@ -639,10 +654,8 @@ __global__ __launch_bounds__(WM * WN * 64,
         continue;
       }
       if (tx == 0)
-        L[0].x = (unsigned)unit(
-            (int)(__hip_atomic_fetch_add(tk, 1L, __ATOMIC_RELAXED,
-                                         __HIP_MEMORY_SCOPE_AGENT) -
-                  (gen << 20)));
+        L[0].x = (unsigned)unit((int)__hip_atomic_fetch_add(
+            tk, 1L, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
       __syncthreads();
       un = (int)L[0].x;
       __syncthreads();
