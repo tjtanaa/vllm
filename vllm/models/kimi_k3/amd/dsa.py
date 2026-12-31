@@ -862,6 +862,7 @@ class KimiK3DSAIndexer(nn.Module):
 _MS_LAYERS: dict[str, "KimiK3DSAMultiStreamMLAWrapper"] = {}
 # 0: the output gate product runs on the aux stream, after the merge.
 _GATE_ON_MAIN = os.environ.get("VLLM_KIMI_DSA_GATE_ON_MAIN", "1") != "0"
+_INDEX_QUERY_FIRST = os.environ.get("VLLM_KIMI_DSA_INDEX_QUERY_FIRST", "1") != "0"
 # None: not created yet; False: unavailable; else the aux AITER comm.
 _MS_COMM: object = None
 
@@ -953,6 +954,7 @@ class _MSState:
         self.q_lat: torch.Tensor | None = None
         self.gate: torch.Tensor | None = None
         self.folded = False
+        self.index_q: torch.Tensor | None = None
 
     def take_pending(self, rows: int) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Called by the sparse MLA backend: hand over the merged CSR slots.
@@ -1137,6 +1139,16 @@ def _ms_q(
             # q_c is ready: the aux stream starts now, not behind the gather
             st.ev_q.record()
             st.ev_q_done = True
+        if _INDEX_QUERY_FIRST and layer.indexer is not None:
+            # Launched before the push below, whose spinning groups hold most
+            # compute units: the score merge waits for this chain.
+            logger.info_once(
+                "Kimi-K3 DSA decode: index query product launched before the query push"
+            )
+            aux = layer.aux_stream
+            with torch.cuda.stream(aux):
+                aux.wait_event(st.ev_q)
+                st.index_q = layer.indexer.wq_index(q_c)[0]
         st.q_lat = akr_dsa.qgather(layer, q_c)
         # the aux-stream score gather may start only once this kernel is done
         # (two spinning kernels must not wait for each other's residency)
@@ -1221,7 +1233,10 @@ def _ms_indexer(
         aux.wait_event(st.ev_q)
         if token_pages is None:
             token_pages = merge_inputs()
-        index_q = ind.wq_index(q_c)[0].view(-1, ind.index_num_heads, ind.index_head_dim)
+        index_q, st.index_q = st.index_q, None
+        if index_q is None:
+            index_q = ind.wq_index(q_c)[0]
+        index_q = index_q.view(-1, ind.index_num_heads, ind.index_head_dim)
         fuse_norm = ind.fused_prep and isinstance(
             ind.k_index_norm, KimiK3DSAIndexerKNorm
         )
