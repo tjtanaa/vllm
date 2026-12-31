@@ -70,6 +70,23 @@ _ONE_PIECE_ROWS = range(1152, 1280 + 1)
 # Below this many own rows one product is faster too: 17 to 54 us a layer at 384
 # to 880 rows. Used only if VLLM_K3_SP_PROJ_STREAM_MIN_ROWS is below it.
 _ONE_PIECE_BELOW = 1024
+# Padded rows of a step with 8 ranks -> how the KDA input projection is cut:
+# (own rows first, first row of the last product). Two halves otherwise. The time a
+# row of the product changes by up to a quarter with its number of rows (4096: 81 ns,
+# 3840: 63 ns), so the cuts were measured, with full and with partly filled steps.
+_INPUT_CUTS: dict[int, tuple[bool, int]] = {
+    4224: (False, 1920),
+    4992: (False, 1920),
+    6016: (False, 1920),
+    7040: (True, 2560),
+    8192: (True, 2944),
+    10240: (True, 5120),
+    11264: (True, 4864),
+    12544: (True, 4864),
+    14080: (True, 5120),
+    15744: (False, 3328),
+    16384: (True, 5376),
+}
 
 _state: "_SPState | None" = None
 
@@ -163,6 +180,7 @@ class _SPState:
                     kv.start(parts, sum(map(len, parts)))
 
             parts = kv.parts if kv is not None else []
+            assert cap is not None
             cap.add_eager(at_replay)
 
     def on_side(self, fn) -> torch.cuda.Event:
@@ -475,22 +493,73 @@ def _o_proj_rs(sp: _SPState, o_proj, rows: int, result: list):
     return forward
 
 
-def _pipelined_input_proj(linear, evs, rows: int, join=None):
+def _pipelined_input_proj(linear, evs, rows: int, join=None, cut: int | None = None):
     """Forward of the attention's first projection, consuming its all-gathered
     input chunk by chunk as the chunks land (unquantized weights only). join: an
-    event of other side work, waited for behind the last product."""
+    event of other side work, waited for behind the last product. cut: the second
+    product starts at this row of chunk 0, not at chunk 1."""
+    C = rows // _CHUNKS
+    starts = [j * C for j in range(_CHUNKS)]
+    if cut is not None:
+        assert _CHUNKS == 2 and 0 < cut <= C
+        starts[1] = cut
 
     def forward(x):
         T = x.shape[0]
         out = torch.empty(T, linear.weight.shape[0], dtype=x.dtype, device=x.device)
         main = torch.cuda.current_stream()
-        C = rows // _CHUNKS
-        for j, ev in enumerate(evs):
+        for ev, lo, hi in zip(evs, starts, [*starts[1:], rows]):
             main.wait_event(ev)
-            r = slice(min(j * C, T), min((j + 1) * C, T))
+            r = slice(min(lo, T), min(hi, T))
             torch.mm(x[r], linear.weight.t(), out=out[r])
         if join is not None:
             main.wait_event(join)
+        return (out, None) if linear.return_bias else out
+
+    return forward
+
+
+def _input_cut(sp: _SPState, rows: int) -> tuple[bool, int | None]:
+    """_INPUT_CUTS for a step of `rows` padded rows; its default is two halves."""
+    if not envs.VLLM_K3_SP_INPUT_CUTS or sp.world != 8:
+        return False, None
+    return _INPUT_CUTS.get(rows, (False, None))
+
+
+def _own_first_input_proj(sp: _SPState, linear, x_own, x_all, evs, rows, cut, join):
+    """_pipelined_input_proj that multiplies this rank's own rows beside the first
+    gather. The other rows then have holes where the own rows were. Those behind
+    row R (own rows a rank) take the foreign rows before R, so two products are left:
+    [R, cut), from chunk 0, and [cut, rows). Copies put the results in place."""
+    R = rows // sp.world
+    C, Cr = rows // _CHUNKS, R // _CHUNKS
+    own = [r.start for r in sp.own_rows(rows)]
+    front = [a for a in range(0, R, Cr) if a not in own]
+    moves = list(zip(front, [a for a in own if a >= R]))
+    assert R <= cut <= C
+
+    def forward(x):
+        T = x.shape[0]
+        w = linear.weight.t()
+        out = torch.empty(rows, w.shape[1], dtype=x.dtype, device=x.device)
+        # A hole behind the batch holds a row of the batch too.
+        end = max([T, *(hole + Cr for _, hole in moves)])
+        main = torch.cuda.current_stream()
+        first = torch.mm(x_own, w)
+        for j, (lo, hi) in enumerate(((R, cut), (cut, end))):
+            main.wait_event(evs[j])
+            for a, hole in moves:
+                # The gather of its chunk writes the own rows into the hole.
+                if hole // C == j:
+                    x_all[hole : hole + Cr].copy_(x_all[a : a + Cr])
+            torch.mm(x_all[lo:hi], w, out=out[lo:hi])
+        for a, hole in moves:
+            out[a : a + Cr].copy_(out[hole : hole + Cr])
+        for j, a in enumerate(own):
+            out[a : a + Cr].copy_(first[j * Cr : (j + 1) * Cr])
+        if join is not None:
+            main.wait_event(join)
+        out = out[:T]
         return (out, None) if linear.return_bias else out
 
     return forward
@@ -1242,9 +1311,22 @@ def _layer(
         )
         # The links are idle from the last pull to the first push of o_proj.
         fired = sp.on_side(sp.early_kv.fire) if sp.early_kv is not None else None
-        override_in = _Override(
-            in_proj, _pipelined_input_proj(in_proj, evs, rows, fired)
-        )
+        own_first, cut = _input_cut(sp, rows) if early is None else (False, None)
+        if cut is not None:
+            logger.info_once(
+                "Kimi-K3 SP prefill: KDA input projection cut at row %d of %d, "
+                "own rows first: %s",
+                cut,
+                rows,
+                own_first,
+            )
+        if own_first:
+            forward_in = _own_first_input_proj(
+                sp, in_proj, x, x_all, evs, rows, cut, fired
+            )
+        else:
+            forward_in = _pipelined_input_proj(in_proj, evs, rows, fired, cut)
+        override_in = _Override(in_proj, forward_in)
     else:
         if sp.early_kv is not None:
             sp.early_kv.sparse_layer()

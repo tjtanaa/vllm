@@ -266,6 +266,7 @@ if TYPE_CHECKING:
     VLLM_K3_SP_SHARDQ: bool = False
     VLLM_K3_SP_DSA_OWN_INPUTS: bool = True
     VLLM_K3_SP_O_PROJ_ONE_PIECE: bool = True
+    VLLM_K3_SP_INPUT_CUTS: bool = True
     VLLM_K3_SP_EARLY_INPUT: bool = True
     VLLM_K3_SP_COLS_NEXT_LOAD: bool = True
     VLLM_K3_SP_PACK_FIELDS: bool = True
@@ -2079,6 +2080,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_K3_SP_O_PROJ_ONE_PIECE": lambda: bool(
         int(os.getenv("VLLM_K3_SP_O_PROJ_ONE_PIECE", "1"))
     ),
+    # The KDA input projection is cut where the product is fast. At most sizes from
+    # 7040 rows the rank's own rows go first, before the peers' rows are here (0: two
+    # halves, both after the first gather).
+    "VLLM_K3_SP_INPUT_CUTS": lambda: bool(int(os.getenv("VLLM_K3_SP_INPUT_CUTS", "1"))),
     # With VLLM_K3_SP_ROW_PROJ=1 or 3: the MoE tail finishes own rows in halves and
     # sends the first half of a following KDA layer's input while it computes the
     # second (0: the next layer makes and sends its input after the whole tail).
