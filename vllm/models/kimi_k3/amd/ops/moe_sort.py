@@ -13,7 +13,8 @@ count: a workgroup takes 32 tokens, ORs a token bit into one LDS word per expert
 offset: a workgroup takes four experts and scans their counts over all blocks.
 place: 32 tokens again. A pair's row is the expert's start + the block's offset +
     the number of earlier tokens of the block in the word. More workgroups write
-    the padding rows and the valid counts.
+    the padding rows and the valid counts. For AITER's MXFP4 second product
+    (output_aux="opus") it also writes the token of each row and each pair's row.
 
 `sort_scales` is AITER's sort of the activation scales without its slow path,
 which starts between 7K and 9K tokens.
@@ -25,8 +26,11 @@ import functools
 import torch
 
 from vllm import envs
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
+
+logger = init_logger(__name__)
 
 THREADS = 256
 BLOCK_TOKENS = 32
@@ -35,9 +39,10 @@ MIN_TOKENS, MAX_TOKENS = 1024, 16384
 
 
 @functools.lru_cache(maxsize=32)
-def _build(E: int, K: int, U: int, tier: int, device: int):
+def _build(E: int, K: int, U: int, tier: int, device: int, aux: bool = False):
     """The three kernels and their launcher. tier: token blocks a thread of
-    `offset` takes; device only keys the cache."""
+    `offset` takes; device only keys the cache. aux: `place` also writes the token
+    of every row and the row of every pair."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from aiter.ops.flydsl.kernels.moe_sorting_kernel import (
@@ -145,7 +150,10 @@ def _build(E: int, K: int, U: int, tier: int, device: int):
             tot[x * 2] = sa
             tot[x * 2 + 1] = sb
 
-    @flyc.kernel(name=f"k3sp_sort_place_e{E}_k{K}_u{U}", known_block_size=[TH, 1, 1])
+    @flyc.kernel(
+        name=f"k3sp_sort_place_e{E}_k{K}_u{U}" + "_aux" * aux,
+        known_block_size=[TH, 1, 1],
+    )
     def place(
         ids: fx.Tensor,
         w: fx.Tensor,
@@ -155,6 +163,8 @@ def _build(E: int, K: int, U: int, tier: int, device: int):
         out_w: fx.Tensor,
         out_experts: fx.Tensor,
         num_valid: fx.Tensor,
+        out_tokens: fx.Tensor,
+        out_rows: fx.Tensor,
         T: fx.Int32,
         NB: fx.Int32,
     ):
@@ -219,6 +229,9 @@ def _build(E: int, K: int, U: int, tier: int, device: int):
                 if ok:
                     out_ids[z] = ((p % K) << 24) | tok
                     out_w[z] = v
+                    if aux:
+                        out_tokens[z] = tok
+                        out_rows[tok * K + p % K] = z
                     # A block's first row is always a pair.
                     if (z & (U - 1)) == 0:
                         out_experts[z >> SHIFT] = e
@@ -233,6 +246,8 @@ def _build(E: int, K: int, U: int, tier: int, device: int):
             if live & (r > 0) & (u >= r):
                 out_ids[z] = (K << 24) | T
                 out_w[z] = fx.Float32(0.0)
+                if aux:
+                    out_tokens[z] = T
             if (b == NB) & (t == 0):
                 num_valid[0] = total << SHIFT
                 num_valid[1] = T
@@ -248,6 +263,8 @@ def _build(E: int, K: int, U: int, tier: int, device: int):
         out_w: fx.Tensor,
         out_experts: fx.Tensor,
         num_valid: fx.Tensor,
+        out_tokens: fx.Tensor,
+        out_rows: fx.Tensor,
         T: fx.Int32,
         NB: fx.Int32,
         NP: fx.Int32,
@@ -257,15 +274,20 @@ def _build(E: int, K: int, U: int, tier: int, device: int):
         offset(cnt, off, tot, NB).launch(
             grid=(WORDS, 1, 1), block=(TH, 1, 1), stream=stream
         )
-        place(ids, w, off, tot, out_ids, out_w, out_experts, num_valid, T, NB).launch(
-            grid=(NP, 1, 1), block=(TH, 1, 1), stream=stream
-        )
+        place(
+            ids, w, off, tot, out_ids, out_w, out_experts, num_valid,
+            out_tokens, out_rows, T, NB,
+        ).launch(grid=(NP, 1, 1), block=(TH, 1, 1), stream=stream)  # fmt: skip
 
     return launch
 
 
-def moe_sort(topk_ids, topk_weights, num_experts: int, block_size: int):
-    """(sorted ids, sorted weights, expert of each block, [valid rows, tokens])."""
+def moe_sort(
+    topk_ids, topk_weights, num_experts: int, block_size: int, aux: bool = False
+):
+    """(sorted ids, sorted weights, expert of each block, [valid rows, tokens]).
+    aux adds AITER's two tables: the token of each row (T: padding) and the row of
+    each (token, slot)."""
     import flydsl.expr as fx
     from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
@@ -276,9 +298,10 @@ def moe_sort(topk_ids, topk_weights, num_experts: int, block_size: int):
     NB, WORDS = cdiv(T, BLOCK_TOKENS), E // 4
     ids, experts, valid = ints(blocks * U), ints(blocks), ints(2)
     weights = torch.empty(blocks * U, dtype=torch.float32, device=dev)
+    tokens, places = (ints(blocks * U), ints(T * K)) if aux else (ids, ids)
     cnt, off, tot = ints(NB * WORDS), ints(NB * WORDS * 2), ints(WORDS * 2)
     _run_compiled(
-        _build(E, K, U, cdiv(NB, THREADS), dev.index or 0),
+        _build(E, K, U, cdiv(NB, THREADS), dev.index or 0, aux),
         topk_ids.reshape(-1),
         topk_weights.reshape(-1),
         cnt,
@@ -288,12 +311,14 @@ def moe_sort(topk_ids, topk_weights, num_experts: int, block_size: int):
         weights,
         experts,
         valid,
+        tokens,
+        places,
         T,
         NB,
         NB + cdiv(E * U, THREADS),
         fx.Stream(torch.cuda.current_stream(dev)),
     )
-    return ids, weights, experts, valid
+    return (ids, weights, experts, valid) + ((tokens, places) if aux else ())
 
 
 @triton.jit
@@ -374,7 +399,8 @@ def prefill_sort():
         plain = not (
             dispatch_policy
             or kw.get("return_local_topk_ids")
-            or kw.get("output_aux")
+            or kw.get("output_aux") not in (None, False, "opus")
+            or kw.get("output") is not None
             or kw.get("accumulate", True)
         )
         if (
@@ -384,7 +410,15 @@ def prefill_sort():
             and sort_supported(topk_ids, topk_weights, num_experts, block_size)
         ):
             unused = torch.empty((0, 0), dtype=moebuf_dtype, device=topk_ids.device)
-            return *moe_sort(topk_ids, topk_weights, num_experts, block_size), unused
+            logger.info_once("Kimi-K3 prefill: own expert sort in three launches")
+            aux = kw.get("output_aux") == "opus"
+            r = moe_sort(topk_ids, topk_weights, num_experts, block_size, aux)
+            return *r[:4], unused, *r[4:]
+        if topk_ids.shape[0] >= MIN_TOKENS:
+            logger.warning_once(
+                "Kimi-K3 prefill: AITER's expert sort runs, not ours. It is several "
+                "times slower beside the all-gathers."
+            )
         return stock(
             topk_ids,
             topk_weights,

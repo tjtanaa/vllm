@@ -27,22 +27,28 @@ def _routing(T, hot=0, spread=1.0):
 
 
 @rocm_gpu
+@pytest.mark.parametrize("aux", [False, "opus"])
 @pytest.mark.parametrize("block", [16, 32, 64, 128, 256])
 @pytest.mark.parametrize(
     ("T", "hot"), [(1024, 0), (1025, 1), (3000, 4), (7168, 0), (9216, 16), (16384, 1)]
 )
-def test_same_sort_as_aiter(T, hot, block):
+def test_same_sort_as_aiter(T, hot, block, aux):
     from aiter.fused_moe import moe_sorting
 
     ids, w = _routing(T, hot)
-    want = moe_sorting(ids, w, E, L, torch.bfloat16, block, accumulate=False)
-    got = ms.moe_sort(ids, w, E, block)
+    kw = {"accumulate": False, "output_aux": aux}
+    want = moe_sorting(ids, w, E, L, torch.bfloat16, block, **kw)
+    got = ms.moe_sort(ids, w, E, block, aux == "opus")
     n = int(want[3][0])
     assert torch.equal(got[3], want[3])
     assert torch.equal(got[0][:n], want[0][:n])
     assert torch.equal(got[1][:n], want[1][:n])
     assert torch.equal(got[2][: n // block], want[2][: n // block])
-    assert [x.shape for x in got] == [x.shape for x in want[:4]]
+    assert [x.shape for x in got[:4]] == [x.shape for x in want[:4]]
+    assert len(got) == (6 if aux else 4)
+    if aux:
+        assert torch.equal(got[4][:n], want[5][:n])
+        assert torch.equal(got[5], want[6])
 
 
 @rocm_gpu
@@ -69,7 +75,7 @@ def test_switch_and_fallback(monkeypatch, switch):
     aiter = ModuleType("aiter")
     monkeypatch.setattr(aiter, "fused_moe", fm, raising=False)
     monkeypatch.setitem(sys.modules, "aiter", aiter)
-    monkeypatch.setattr(ms, "moe_sort", lambda *a: ("own",) * 4)
+    monkeypatch.setattr(ms, "moe_sort", lambda *a: ("own",) * (6 if a[4] else 4))
     monkeypatch.setattr(ms, "sort_scales", lambda *a: "own")
     stock = fm._moe_sorting_impl
 
@@ -86,7 +92,10 @@ def test_switch_and_fallback(monkeypatch, switch):
         assert call(512) == "stock"
         assert call(2048, accumulate=True) == "stock"
         assert call(2048, num_local_tokens=1) == "stock"
-        assert call(2048, output_aux="opus") == "stock"
+        # What AITER's MXFP4 second product asks for: also the two tables.
+        assert call(2048, output_aux="opus") == own
+        assert call(2048, output_aux=True) == "stock"
+        assert call(2048, output=torch.zeros(1)) == "stock"
         scale = torch.zeros(2048, L // 32, dtype=torch.uint8)
         ids = torch.zeros(64, dtype=torch.int32)
         assert fm.mxfp4_moe_sort_fwd(scale, ids, None, 2048, L) == own
