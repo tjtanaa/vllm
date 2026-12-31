@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The joined KDA launch waits on int32 counters that only grow. After 2^31 / 5
+"""The joined KDA launches wait on int32 counters that only grow. After 2^31 / 5
 launches (a day or more of decode) they pass the end of int32: a launch there must
 still wait for its partial sums.
 
@@ -14,9 +14,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.models.kimi_k3.amd import kda_in_core
+from vllm.models.kimi_k3.amd import kda_in_core, kda_six_rows
 
-KS, TILES, STRIDE = 5, 50, 1088
+KS, TILES, EXTRA, STRIDE = 5, 50, 6, 1088
 OVER = 2**31 // KS  # this launch, counted from 0, is the first one past the end
 # One chunk of every seventh tile stores its partial sums late.
 AT = 'asm volatile("s_nop 15\\n\\ts_nop 15");\n'
@@ -33,13 +33,14 @@ def _counters(launches: int, device) -> torch.Tensor:
     c[KS * 32 :: STRIDE][:TILES] = arrived
     started = c.view(torch.int64)
     started[250 * STRIDE // 2] = launches * TILES * KS
+    started[254 * STRIDE // 2] = launches * EXTRA
     return c.to(device)
 
 
 @pytest.mark.skipif(
     not (torch.cuda.is_available() and torch.version.hip), reason="needs a ROCm GPU"
 )
-@pytest.mark.parametrize("module, q", [(kda_in_core, 4)])
+@pytest.mark.parametrize("module, q", [(kda_in_core, 4), (kda_six_rows, 6)])
 def test_waits_for_partial_sums_past_int32(module, q, tmp_path):
     device = torch.device("cuda", 0)
     if "gfx950" not in torch.cuda.get_device_properties(device).gcnArchName:
@@ -85,6 +86,9 @@ def test_waits_for_partial_sums_past_int32(module, q, tmp_path):
             args = kda_in_core.core_args(
                 layer, m, conv.transpose(1, 2), states, accepted, out
             )
+            if module is kda_six_rows:  # without tags: every state is stored
+                fields = {f[0]: getattr(args, f[0]) for f in args._fields_}
+                args = kda_six_rows.Core(**fields, q=q)
             v = ctypes.c_void_p
             err = lib.kda_in_core(
                 v(x.data_ptr()),

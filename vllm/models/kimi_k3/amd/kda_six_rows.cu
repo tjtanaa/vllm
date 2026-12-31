@@ -620,11 +620,12 @@ __global__ __launch_bounds__(WM * WN * 64,
       int hv = un % 12;
       // tiles 48 and 49 (gate, b) serve every unit: seen once
       if (tx < (first ? 6 : 4))
-        while (__hip_atomic_load(
-                   ctr + (tx < 4 ? tx * 12 + hv : 44 + tx) * 1088 + KS * 32,
-                   __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) -
-                   goal <
-               0)
+        // unsigned: the counters pass 2^31 after 2^31 / KS launches
+        while (
+            (int)((unsigned)__hip_atomic_load(
+                      ctr + (tx < 4 ? tx * 12 + hv : 44 + tx) * 1088 + KS * 32,
+                      __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) -
+                  (unsigned)goal) < 0)
           __builtin_amdgcn_s_sleep(8);
       __syncthreads();
       first = false;
