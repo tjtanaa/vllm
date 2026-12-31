@@ -258,6 +258,7 @@ if TYPE_CHECKING:
     VLLM_K3_SP_GATE_STREAM_MIN_ROWS: int = 0
     VLLM_K3_SP_EXPERT_SUM_STREAM_MIN_ROWS: int = 3072
     VLLM_K3_SP_EXPERT_ONE_RCP: bool = True
+    VLLM_K3_SP_EXPERT_TILE_128: bool = True
     VLLM_ROCM_K31_MEGA_MOE_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS: int = 1024
@@ -2025,6 +2026,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Part 1 (gate and up) with one reciprocal an output. 0: AITER's kernel.
     "VLLM_K3_SP_EXPERT_ONE_RCP": lambda: bool(
         int(os.getenv("VLLM_K3_SP_EXPERT_ONE_RCP", "1"))
+    ),
+    # 8193 to 16384 rows: part 1 in 128-row tiles, part 2 in 64-row tiles that
+    # end at once without rows (also at 2049 to 4096 rows, where AITER has that
+    # pair of tiles already). Same bits. 0: AITER's table row (64 and 64).
+    "VLLM_K3_SP_EXPERT_TILE_128": lambda: bool(
+        int(os.getenv("VLLM_K3_SP_EXPERT_TILE_128", "1"))
     ),
     "VLLM_K3_SP_PREFILL_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_K3_SP_PREFILL_MIN_TOKENS", "4096")
