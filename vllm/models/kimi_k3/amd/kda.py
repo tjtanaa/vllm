@@ -11,7 +11,7 @@ from vllm import _custom_ops as ops
 from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import divide
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -53,6 +53,7 @@ from vllm.models.kimi_k3.amd import (
     akr_kda_prefill,
     kda_in_core,
     kda_recover,
+    kda_six_rows,
 )
 from vllm.models.kimi_k3.amd.kda_metadata import (
     PREFILL_CONV_BLOCK_M,
@@ -421,6 +422,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         self._akr_decode = not self.use_recoverssm and akr_kda.setup(self)
         # in_proj + that launch as one, from 113 rows
         self._kda_in_core = kda_in_core.setup(self)
+        # the same with 5 drafts, from 66 rows, with one state a request and step
+        self._kda_six_rows = kda_six_rows.setup(self)
         # RecoverSSM: own in_proj, one launch for the core, own state commit
         self._kda_recover = self._akr_recoverssm and kda_recover.setup(self)
         if self.use_recoverssm:
@@ -470,6 +473,10 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         o_proj, when it ran the whole core too (kda_entry_core)."""
         if core_output is not None:
             return self.o_proj(core_output.flatten(1))[0]
+        if projected_qkvgfab is None and self._kda_six_rows:
+            joined = kda_six_rows.step(self, hidden_states, positions)
+            if joined is not None:
+                return self.o_proj(joined.flatten(1))[0]
         if projected_qkvgfab is None and self._kda_in_core:
             joined = kda_in_core.step(self, hidden_states)
             if joined is not None:
@@ -567,6 +574,13 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         # DS layout stores it that way directly; SD layout needs a transpose.
         if not is_conv_state_dim_first():
             conv_state = conv_state.transpose(-1, -2)
+
+        if (
+            self._kda_six_rows
+            and num_accepted_tokens is not None
+            and forward_context.cudagraph_runtime_mode != CUDAGraphMode.FULL
+        ):  # with a full graph the metadata builder has done it
+            kda_six_rows.fill([recurrent_state], m)
 
         if g1 is None:
             if self._kda_recover:

@@ -24,7 +24,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointMetadata,
 )
-from vllm.models.kimi_k3.amd import akr_kda_prefill
+from vllm.models.kimi_k3.amd import akr_kda_prefill, kda_six_rows
 from vllm.models.kimi_k3.amd.ops.kda_replayssm import KDAReplaySSMCommitContext
 from vllm.models.kimi_k3.amd.specialized_decode.levers import EAGERPREP, preparation_on
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
@@ -409,6 +409,7 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
             if fused is not None:
                 if self.use_replayssm:
                     return self._with_replayssm_commit(fused, common_attn_metadata)
+                self._states_before_step(fused)
                 return fused
         base_metadata = common_attn_metadata
         if self.use_replayssm:
@@ -469,7 +470,17 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
         akr_kda_prefill.attach_chunk_counts(
             attn_metadata, common_attn_metadata.query_start_loc_cpu
         )
+        if not self.use_replayssm:
+            self._states_before_step(attn_metadata)
         return attn_metadata
+
+    def _states_before_step(self, m: GDNAttentionMetadata) -> None:
+        """Records that the last step of kda_six_rows left become states when this step
+        runs another kernel."""
+        forward_context = self.vllm_config.compilation_config.static_forward_context
+        layers = [forward_context.get(name) for name in self.layer_names]
+        if all(getattr(x, "kv_cache", None) for x in layers):
+            kda_six_rows.before_step(layers, m, self.kv_cache_spec.block_size)
 
     def _build_spec_decode_fused(
         self,
