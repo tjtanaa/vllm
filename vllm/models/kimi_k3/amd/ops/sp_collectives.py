@@ -476,7 +476,7 @@ def _pack_fields(
     V: tl.constexpr, S: tl.constexpr, K: tl.constexpr, N: tl.constexpr,
     BR: tl.constexpr, BC: tl.constexpr,
 ):  # fmt: skip
-    """dst row r = [vals | scales | ids | weights] of row r, in 32-bit words."""
+    """Dst row r = [vals | scales | ids | weights] of row r, in 32-bit words."""
     r = (tl.program_id(0) * BR + tl.arange(0, BR))[:, None]
     m = r < R
     c = (tl.program_id(1) * BC + tl.arange(0, BC))[None, :]
@@ -970,6 +970,21 @@ class SPCollectives:
         b = self._buf(name, numel)
         self._barrier(b)
         b.tag = key
+
+    def slots_enter(self, name, numel):
+        """Before other kernels store into the slots of `name` (ops/sum_push.py):
+        every peer is done with the previous contents. No rs_chunk tag: behind
+        slots_sum a peer may still read, so the next user needs its own barrier."""
+        b = self._buf(name, numel)
+        self._barrier(b)
+        return b.ptrs
+
+    def slots_sum(self, name, out):
+        """Behind those stores: out = own rows [R, N] of the sum over the ranks."""
+        R, N = out.shape
+        b = self._buf(name, R * self.world * N)
+        self._barrier(b)
+        self._sum_rows(b, 0, R, out, R * N)
 
     def cols_chunk(self, x, name, ctas, j, k, R, alone=False):
         """X [<= R * world, K]: this rank's column block, in token order. Returns

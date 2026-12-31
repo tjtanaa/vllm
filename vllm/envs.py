@@ -257,6 +257,7 @@ if TYPE_CHECKING:
     VLLM_K3_SP_PROJ_STREAM_MIN_ROWS: int = 1024
     VLLM_K3_SP_GATE_STREAM_MIN_ROWS: int = 0
     VLLM_K3_SP_EXPERT_SUM_STREAM_MIN_ROWS: int = 3072
+    VLLM_K3_SP_EXPERT_SUM_PUSH: bool = True
     VLLM_K3_SP_EXPERT_ONE_RCP: bool = True
     VLLM_K3_SP_EXPERT_TILE_128: bool = True
     VLLM_ROCM_K31_MEGA_MOE_MTPR: int = 0
@@ -2023,6 +2024,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # AITER's non-temporal loads from this many rows on, same bits. 0: off.
     "VLLM_K3_SP_EXPERT_SUM_STREAM_MIN_ROWS": lambda: int(
         os.getenv("VLLM_K3_SP_EXPERT_SUM_STREAM_MIN_ROWS", "3072")
+    ),
+    # In steps that stream gate_up_proj whole (VLLM_K3_SP_GATE_STREAM_MIN_ROWS) the
+    # top-16 sum stores its rows into the owners' mailboxes, in place of a push
+    # behind it, and gate_up_proj runs beside it (ops/sum_push.py). Same bits. 0: off.
+    "VLLM_K3_SP_EXPERT_SUM_PUSH": lambda: bool(
+        int(os.getenv("VLLM_K3_SP_EXPERT_SUM_PUSH", "1"))
     ),
     # Part 1 (gate and up) with one reciprocal an output. 0: AITER's kernel.
     "VLLM_K3_SP_EXPERT_ONE_RCP": lambda: bool(

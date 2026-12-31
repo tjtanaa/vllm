@@ -29,6 +29,8 @@ import sys
 import tempfile
 from typing import Any
 
+import torch
+
 from vllm import envs
 from vllm.logger import init_logger
 
@@ -106,9 +108,26 @@ def _one_rcp(stock):
     return get
 
 
+# Set while a step's experts run: takes the slots [tokens, 16, N] in place of the
+# sum, or returns False (_SumPush in sequence_parallel.py).
+sum_sink: Any = None
+
+
 def _streaming_sum(stock, min_rows: int):
+    signature = inspect.signature(stock)
+
     @functools.wraps(stock)
     def run(target, out, token_num, *args, **kwargs):
+        if sum_sink is not None:
+            v = signature.bind(target, out, token_num, *args, **kwargs).arguments
+            plain = not any(
+                v.get(n) is not None and v[n] is not False
+                for n in ("expert_mask", "topk_weights", "is_fp8", "is_fp4")
+            ) and not v.get("skip_dropped")
+            if plain and out.dtype == target.dtype == torch.bfloat16:
+                slots = target.view(token_num, v["topk"], v["model_dim"])
+                if sum_sink(slots):
+                    return None
         if token_num >= min_rows:
             kwargs["streaming_loads"] = True
         return stock(target, out, token_num, *args, **kwargs)

@@ -916,12 +916,15 @@ def _moe(
         keep: tuple = ()
     else:
         gate = _streamed_gate_up(sp, moe)
+        push = _sum_push(sp, runner, rows) if gate is not None else None
         lat, x, ev_x, keep = _gathered_routed_latent(
-            sp, runner, y, topk_w, topk_ids, T, gather_x=gate is None
+            sp, runner, y, topk_w, topk_ids, T, gather_x=gate is None, push=push
         )
         if gate is not None:
             whole = runner._k3_sp_kept_tail
-            return _moe_tail_own(sp, moe, runner, lat, y, keep, rows, gate, whole, main)
+            return _moe_tail_own(
+                sp, moe, runner, lat, y, keep, rows, gate, whole, main, push
+            )
     return _moe_tail(sp, moe, runner, lat, x, ev_x, keep, rows, H, T, main)
 
 
@@ -952,8 +955,80 @@ def _unpack(gathered: torch.Tensor, L: int, k: int) -> list[torch.Tensor]:
     return parts
 
 
+class _SumPush:
+    """The experts' top-16 sum stores into the owners' slots of "p" itself. The
+    shared experts' gate_up runs beside it, where it would else run beside the
+    exchange behind the sum."""
+
+    def __init__(self, sp: _SPState, rows: int, N: int):
+        self.sp, self.rows, self.N = sp, rows, N
+        self.entered: torch.cuda.Event | None = None
+        self.slots: torch.Tensor | None = None  # alive until the sum has read them
+        self.lat_own: torch.Tensor | None = None
+        self.done: torch.cuda.Event | None = None
+
+    def enter(self) -> None:
+        """In front of the layer's weight pulls: hidden beside the experts. Nothing
+        between here and the sum uses "p"."""
+
+        def fn():
+            self.ptrs = self.sp.comm.slots_enter("p", self.rows * self.N)
+
+        self.entered = self.sp.on_side(fn)
+
+    def __call__(self, slots: torch.Tensor) -> bool:
+        sp, R = self.sp, self.rows // self.sp.world
+        # All rows in one sum: a part would leave old rows in the owners' slots.
+        if self.done is not None or slots.shape[::2] != (self.rows, self.N):
+            return False
+        from vllm.models.kimi_k3.amd.ops.sum_push import sum_push
+
+        # Read on the current stream, so its memory comes from there.
+        self.lat_own = torch.empty(R, self.N, dtype=torch.bfloat16, device=sp.dev)
+
+        def fn():
+            sum_push(slots, self.ptrs, sp.rank, self.rows)
+            sp.comm.slots_sum("p", self.lat_own)
+
+        self.slots = slots
+        # Behind the pulls: the streamed gate_up_proj is complete after it, too.
+        self.pulled = sp.on_side(lambda: None)
+        self.done = sp.on_side(fn)
+        logger.info_once(
+            "Kimi-K3 SP prefill: the experts' sum stores into the mailboxes"
+        )
+        return True
+
+    def __enter__(self):
+        from vllm.models.kimi_k3.amd.ops import expert_prefill
+
+        expert_prefill.sum_sink = self
+        return self
+
+    def __exit__(self, *exc):
+        from vllm.models.kimi_k3.amd.ops import expert_prefill
+
+        expert_prefill.sum_sink = None
+
+
+def _sum_push(sp: _SPState, runner, rows: int) -> "_SumPush | None":
+    from vllm.models.kimi_k3.amd.ops import sum_push
+
+    N = runner.moe_config.hidden_dim
+    if not envs.VLLM_K3_SP_EXPERT_SUM_PUSH or not sum_push.fits(sp.world, rows, N):
+        return None
+    return _SumPush(sp, rows, N)
+
+
 def _gathered_routed_latent(
-    sp: _SPState, runner, y, topk_w, topk_ids, T: int, gather_x: bool = True
+    sp: _SPState,
+    runner,
+    y,
+    topk_w,
+    topk_ids,
+    T: int,
+    gather_x: bool = True,
+    push: _SumPush | None = None,
 ):
     """The TP routed experts on all tokens: the routed input projection on own
     rows, one all-gather of the MXFP4 latent, its scales and the routing, then
@@ -985,6 +1060,8 @@ def _gathered_routed_latent(
     x, ev_x = None, None
     if gather_x:
         x, ev_x = sp.ag_async(y, "x", (sp.engines & 2,) * _CHUNKS)
+    if push is not None:
+        push.enter()
     _pull_ahead(sp)
     if not one:
         parts = _unpack(gathered, L, k)
@@ -999,8 +1076,9 @@ def _gathered_routed_latent(
     runner.routed_experts._ensure_moe_quant_config_init()
     proj.forward_quantized = lambda a1: (vals_all, scales_all)
     proj.min_sharded_tokens = 0
+    sink = contextlib.nullcontext() if push is None else push
     try:
-        with prefill_sort():
+        with prefill_sort(), sink:
             lat = runner.routed_experts.forward_modular(
                 x=torch.empty(T, H, dtype=y.dtype, device=sp.dev),
                 topk_weights=w_all,
@@ -1220,23 +1298,28 @@ def _streamed_gate_up(sp: _SPState, moe) -> torch.Tensor | None:
 
 
 def _moe_tail_own(
-    sp: _SPState, moe, runner, lat, y, keep, rows: int, gate, whole, main
+    sp: _SPState, moe, runner, lat, y, keep, rows: int, gate, whole, main, push=None
 ) -> torch.Tensor:
     """_moe_tail_kept with the whole gate_up_proj too: the shared experts take this
-    rank's own rows y [R, H], and only the latent crosses the links."""
+    rank's own rows y [R, H], and only the latent crosses the links. push: the
+    experts' sum has sent it already (lat is not written then)."""
     R, N = rows // sp.world, lat.shape[1]
-    lat_own = torch.empty(R, N, dtype=torch.bfloat16, device=sp.dev)
-    # Behind the pulls on the side stream, so `gate` is complete after it, too.
-    main.wait_event(
-        sp.on_side(lambda: sp.comm.rs_enter("p", rows * N, (R, _CHUNKS, N)))
-    )
+    if push is not None and push.done is not None:
+        main.wait_event(push.pulled)
+        ev_lat, lat_own = push.done, push.lat_own
+    else:
+        lat_own = torch.empty(R, N, dtype=torch.bfloat16, device=sp.dev)
+        # Behind the pulls on the side stream, so `gate` is complete after it, too.
+        main.wait_event(
+            sp.on_side(lambda: sp.comm.rs_enter("p", rows * N, (R, _CHUNKS, N)))
+        )
 
-    def latent_rs(lat=lat):
-        for j in range(_CHUNKS):
-            part = lat[sp.chunk(j, rows)]
-            sp.comm.rs_chunk(part, "p", _CTAS_COLS, j, _CHUNKS, R, lat_own)
+        def latent_rs(lat=lat):
+            for j in range(_CHUNKS):
+                part = lat[sp.chunk(j, rows)]
+                sp.comm.rs_chunk(part, "p", _CTAS_COLS, j, _CHUNKS, R, lat_own)
 
-    ev_lat = sp.on_side(latent_rs)
+        ev_lat = sp.on_side(latent_rs)
     # [R, world, gate_r | up_r]: the activation halves its last dimension, and
     # its output is in the column order of the kept down_proj.
     both = torch.mm(y, gate.t()).view(R * sp.world, -1)
@@ -1245,7 +1328,7 @@ def _moe_tail_own(
     normed = runner.routed_output_transform.norm(lat_own)
     out = torch.mm(torch.cat([act, normed], dim=1), whole.t())
     # Read on the side stream; the wait above ordered those reads.
-    del keep, lat
+    del keep, lat, push
     return out
 
 
