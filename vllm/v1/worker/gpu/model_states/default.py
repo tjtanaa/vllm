@@ -73,8 +73,7 @@ class DefaultModelState(ModelState):
             self.rope_state.init_prefill_positions(
                 req_index,
                 self.model,
-                # Text requests arrive as an int32 array; models expect a list.
-                list(new_req_data.prefill_token_ids),
+                new_req_data.prefill_token_ids,
                 mm_features=mm_features,
             )
         if self.prompt_embeds_state is not None:
