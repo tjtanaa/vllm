@@ -268,6 +268,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_K31_SHARED_EXPERT_MXFP4: bool = False
     VLLM_K3_SP_SHARDQ: bool = False
     VLLM_K3_SP_DSA_OWN_INPUTS: bool = True
+    VLLM_K3_SP_DSA_OWN_JOINED: bool = True
     VLLM_K3_SP_DSA_FEW_LAUNCHES: bool = True
     VLLM_K3_SP_O_PROJ_ONE_PIECE: bool = True
     VLLM_K3_SP_INPUT_CUTS: bool = True
@@ -2092,6 +2093,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (vllm/models/kimi_k3/amd/ops/sp_own_inputs.py).
     "VLLM_K3_SP_DSA_OWN_INPUTS": lambda: bool(
         int(os.getenv("VLLM_K3_SP_DSA_OWN_INPUTS", "1"))
+    ),
+    # With VLLM_K3_SP_DSA_OWN_INPUTS: their products and the gather use one buffer
+    # each, without a copy of all rows, and q is normalized on own rows. Same bits.
+    "VLLM_K3_SP_DSA_OWN_JOINED": lambda: bool(
+        int(os.getenv("VLLM_K3_SP_DSA_OWN_JOINED", "1"))
     ),
     # Prefill DSA layers without fills, index tensors and copies that a whole step
     # of own rows does not need (0: the launches of before, same bits).

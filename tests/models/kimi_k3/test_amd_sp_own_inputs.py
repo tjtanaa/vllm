@@ -29,6 +29,13 @@ class _Linear(torch.nn.Module):
         return F.linear(x, self.weight), None
 
 
+class _Norm(torch.nn.Module):
+    """Twice the input: exact, and a missing or second norm shows."""
+
+    def forward(self, x):
+        return 2 * x
+
+
 class _Peers:
     """Collectives of WORLD threads."""
 
@@ -46,6 +53,20 @@ class _Peers:
 class _SP:
     def __init__(self, peers, rank):
         self.peers, self.rank, self.world, self.sent = peers, rank, WORLD, []
+        self.comm = self  # ag_stage and ag_pull below
+
+    def on_side(self, fn):
+        fn()
+
+    def ag_stage(self, x, name):
+        self.sent.append(x.shape[1])
+        self.staged = x.clone()
+
+    def ag_pull(self, name, out, j, k, R):
+        c = R // k
+        for r, y in enumerate(self.peers.exchange(self.rank, self.staged)):
+            a = (j * WORLD + r) * c
+            out[a : a + c] = y[j * c : (j + 1) * c]
 
     def own_rows(self, rows):
         c = rows // CHUNKS // WORLD
@@ -85,13 +106,17 @@ def layer(monkeypatch):
         ms_name="mla",
         fused_qkv_a_proj=_Linear(HIDDEN, NQ + NKV, 4),
         q_lora_rank=NQ,
+        q_a_layernorm=_Norm(),
+        fuse_qkv_rmsnorm=True,
+        fuse_qkv_rmsnorm_max_tokens=T - 1,
     )
 
 
 def _project(w, x):
     """The projections in the order of the wrapper's forward."""
     qkv = w.fused_qkv_a_proj(x)[0]
-    q_c = qkv[:, :NQ].clone()
+    q_in = qkv[:, :NQ]
+    q_c = 2 * q_in if w.fuse_qkv_rmsnorm else w.q_a_layernorm(q_in)
     i = w.indexer
     return q_c, qkv[:, NQ:], i.wq_index(q_c)[0], i.wk_index(x)[0], i.wv_index(x)[0]
 
@@ -108,14 +133,21 @@ def _copy_of(layer):
         old, m = getattr(owner, name), _Linear(1, 1, 0)
         m.weight = old.weight
         setattr(owner, name, m)
+    new.q_a_layernorm = _Norm()
     return new
 
 
+@pytest.mark.parametrize("joined", [True, False])
 @pytest.mark.parametrize(
     "own_rows, num_decode",
     [(True, 0), (True, 3), (True, 11), (False, 3), (False, 0)],
 )
-def test_read_rows_hold_the_full_projections(layer, monkeypatch, own_rows, num_decode):
+def test_read_rows_hold_the_full_projections(
+    layer, monkeypatch, own_rows, num_decode, joined
+):
+    monkeypatch.setenv("VLLM_K3_SP_DSA_OWN_JOINED", str(int(joined)))
+    stream = SimpleNamespace(wait_event=lambda ev: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
     x = torch.randint(-2, 3, (ROWS, HIDDEN)).to(torch.bfloat16)
     want = _project(layer, x[:T])
     peers = _Peers()
@@ -128,7 +160,7 @@ def test_read_rows_hold_the_full_projections(layer, monkeypatch, own_rows, num_d
     )
     monkeypatch.setattr(
         "vllm.models.kimi_k3.amd.dsa._ms_prologue",
-        lambda qkv, token, name: (qkv[:, :NQ], qkv[:, NQ:], None),
+        lambda qkv, token, name: (2 * qkv[:, :NQ], qkv[:, NQ:], None),
     )
 
     def run(rank):
@@ -137,6 +169,7 @@ def test_read_rows_hold_the_full_projections(layer, monkeypatch, own_rows, num_d
             sp, w = _SP(peers, rank), _copy_of(layer)
             sl = sp.own_rows(ROWS)
             own = oi.OwnInputs(sp, w, torch.cat([x[s] for s in sl]), ROWS, T)
+            assert own.joined == joined
             nan = float("nan")
             with own as x_all:
                 read = torch.zeros(T, dtype=torch.bool)
@@ -145,6 +178,7 @@ def test_read_rows_hold_the_full_projections(layer, monkeypatch, own_rows, num_d
                 x_all[~read] = nan  # undefined: must not reach a row that is read
                 q_c, kv, iq, ik, iv = _project(w, x_all)
             assert "forward" not in vars(w.fused_qkv_a_proj)
+            assert "forward" not in vars(w.q_a_layernorm) and w.fuse_qkv_rmsnorm
             q_c[~read] = iq[~read] = iv[~read] = nan
             own.index_q, own.index_v = iq, iv
             st = dict(x=x_all, q_c=q_c, T=T, layer=w, own=own)
@@ -171,6 +205,13 @@ def test_read_rows_hold_the_full_projections(layer, monkeypatch, own_rows, num_d
             assert torch.equal(got[read], full[read])
         assert sent == [256]  # not the layer input
     assert (results[0][0] | results[1][0]).all()
+
+
+def test_small_steps_keep_the_fused_norm(layer):
+    x = torch.zeros(ROWS // WORLD, HIDDEN, dtype=torch.bfloat16)
+    sp = _SP(_Peers(), 0)
+    assert oi.OwnInputs(sp, layer, x, ROWS, T).joined
+    assert not oi.OwnInputs(sp, layer, x, ROWS, T - 1).joined
 
 
 def test_complete_finds_the_call_by_its_query(layer, monkeypatch):

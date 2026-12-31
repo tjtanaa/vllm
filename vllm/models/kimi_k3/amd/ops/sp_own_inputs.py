@@ -74,6 +74,15 @@ class OwnInputs:
         self.index_q: torch.Tensor | None = None
         self.index_v: torch.Tensor | None = None
         self._key: torch.Tensor | None = None
+        # Up to that size the layer takes q's and the KV's norm as one launch.
+        fused = layer.fuse_qkv_rmsnorm_max_tokens if layer.fuse_qkv_rmsnorm else 0
+        self.joined = envs.VLLM_K3_SP_DSA_OWN_JOINED and fused < T
+        self._q: torch.Tensor | None = None  # own rows, for the next q norm
+        if fused < T:
+            logger.info_once(
+                "Kimi-K3 prefill: DSA input projections of own rows: %s",
+                "one buffer, no copy" if self.joined else "copied to all rows (served)",
+            )
 
     def _spread(self, y: torch.Tensor) -> torch.Tensor:
         """Own rows at their token rows; the other rows are undefined."""
@@ -93,6 +102,38 @@ class OwnInputs:
         got = self.sp.ag(send)[: self.T]
         self._key = got[:, n_kv : n_kv + nk].contiguous()
         return torch.cat((self._spread(y[:, :nq]), got[:, :n_kv]), 1), None
+
+    def _qkv_joined(self, _):
+        """_qkv without a copy of the whole step: both products write one buffer
+        [q | kv | key | pad]. The gather lands nq values behind the start of its
+        memory, so that a view with the gather's row stride is the [q | kv] tensor
+        that the layer splits. That view's q columns hold other values: _q_norm
+        takes q from the own rows."""
+        layer, sp, x = self.layer, self.sp, self.x_own
+        wa, wk = layer.fused_qkv_a_proj.weight, layer.indexer.wk_index.weight
+        R, nq, na, nk = x.shape[0], layer.q_lora_rank, wa.shape[0], wk.shape[0]
+        N = -(-(na - nq + nk) // _AG_COLS) * _AG_COLS
+        y = x.new_empty(R, nq + N)
+        torch.mm(x, wa.t(), out=y[:, :na])
+        torch.mm(x, wk.t(), out=y[:, na : na + nk])
+        memory = x.new_empty(nq + R * sp.world * N)
+        got = memory[nq:].view(R * sp.world, N)
+        # sp.ag of rows with a stride, into `got`.
+        sp.on_side(lambda: sp.comm.ag_stage(y[:, nq:], "x"))
+        for j in range(2):
+            ev = sp.on_side(lambda j=j: sp.comm.ag_pull("x", got, j, 2, R))
+        torch.cuda.current_stream().wait_event(ev)
+        self._key = got[: self.T, na - nq : na - nq + nk].contiguous()
+        self._q, self._fuse = y[:, :nq], layer.fuse_qkv_rmsnorm
+        layer.fuse_qkv_rmsnorm = False  # until _q_norm
+        return memory.as_strided((self.T, na), (N, 1), 0), None
+
+    def _q_norm(self, q_c: torch.Tensor) -> torch.Tensor:
+        own, self._q = self._q, None
+        if own is None:
+            return self._norm(q_c)
+        self.layer.fuse_qkv_rmsnorm = self._fuse
+        return self._spread(self._norm(own))
 
     def _wk(self, _):
         key, self._key = self._key, None
@@ -122,7 +163,11 @@ class OwnInputs:
 
     def __enter__(self):
         ind = self.layer.indexer
-        self.layer.fused_qkv_a_proj.forward = self._qkv
+        if self.joined:
+            self._norm = self.layer.q_a_layernorm.forward
+            self.layer.q_a_layernorm.forward = self._q_norm
+        qkv = self._qkv_joined if self.joined else self._qkv
+        self.layer.fused_qkv_a_proj.forward = qkv
         ind.wk_index.forward = self._wk
         ind.wq_index.forward = self._wq
         ind.wv_index.forward = self._wv
@@ -130,6 +175,10 @@ class OwnInputs:
 
     def __exit__(self, *exc):
         ind = self.layer.indexer
+        if self.joined:
+            del self.layer.q_a_layernorm.forward
+        if self._q is not None:  # an error before the norm
+            self.layer.fuse_qkv_rmsnorm, self._q = self._fuse, None
         for m in (
             self.layer.fused_qkv_a_proj,
             ind.wk_index,
