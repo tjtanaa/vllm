@@ -34,6 +34,9 @@ keeps the form it was captured with):
   (8 ranks; same bits, 1.5 us a launch slower at 17 to 32 rows).
 - VLLM_KIMI_AKR_EXPERTS_TN512=0: 256 instead of 512 output columns a group in the
   routed experts.
+- VLLM_KIMI_AKR_EXPERTS_DIE_ORDER=0: above 96 rows the routed experts' groups start in
+  plain order again. Same bits; by compute die, an expert with more than 16 rows reads
+  its weights the second time from L2: -2 us a launch at 126 rows, -6 at 216.
 - VLLM_KIMI_AKR_EXPERTS_SCALES2=all|w13|off (default all): the routed experts read the
   weights' block scales in 2 bits, for the gate and up weights (w13) or for all three.
   Same output bits. The stock scales stay for the unfused path, so w13 costs 22 MB and
@@ -53,6 +56,7 @@ logger = init_logger(__name__)
 MAX_M = 192
 WIDE_MAX_M = 384  # the split form
 LOW_TILES = 6  # row tiles (96 rows) up to which split_low.py was measured
+DIE_ORDER_ROWS = 97  # experts: groups ordered by compute die from here on
 LATENT, HIDDEN, SHARED, EXPERTS = 3584, 7168, 768, 896
 _OFF = ("0", "false", "off", "no", "none")
 
@@ -316,8 +320,17 @@ def routed_experts(lib, *args, **kwargs):
         return lib.mxfp4_moe_experts(*args, **kwargs)
     from amd_kernels.moe.mxfp4_h3584_i3072_e896_top16 import fused, host
 
+    compile_fused = fused.compile_fused
+    if args[0].shape[0] >= DIE_ORDER_ROWS and _on("EXPERTS_DIE_ORDER"):
+        from vllm.models.kimi_k3.amd.ops.third_party.moe_front import experts_die_order
+
+        compile_fused = experts_die_order.compile_fused
+        logger.info_once(
+            "Kimi-K3 routed experts: groups ordered by compute die from %d rows",
+            DIE_ORDER_ROWS,
+        )
     original = host.compile_fused
-    host.compile_fused = functools.partial(fused.compile_fused, tn2=512)
+    host.compile_fused = functools.partial(compile_fused, tn2=512)
     try:
         return lib.mxfp4_moe_experts(*args, **kwargs)
     finally:
