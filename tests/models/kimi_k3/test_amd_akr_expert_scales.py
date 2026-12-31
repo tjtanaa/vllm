@@ -20,7 +20,7 @@ class _Weights:
 @pytest.mark.parametrize(
     "value, calls",
     [
-        (None, []),
+        (None, [True]),
         ("", []),
         ("off", []),
         ("0", []),

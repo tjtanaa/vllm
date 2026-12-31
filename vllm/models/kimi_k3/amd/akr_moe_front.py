@@ -34,12 +34,11 @@ keeps the form it was captured with):
   (8 ranks; same bits, 1.5 us a launch slower at 17 to 32 rows).
 - VLLM_KIMI_AKR_EXPERTS_TN512=0: 256 instead of 512 output columns a group in the
   routed experts.
-- VLLM_KIMI_AKR_EXPERTS_SCALES2=off|w13|all (default off): the routed experts read the
+- VLLM_KIMI_AKR_EXPERTS_SCALES2=all|w13|off (default all): the routed experts read the
   weights' block scales in 2 bits, for the gate and up weights (w13) or for all three.
   Same output bits. The stock scales stay for the unfused path, so w13 costs 22 MB and
   all 48 MB a layer and rank: 2.0 and 4.4 GB for 92 layers. A fixed
-  --kv-cache-memory-bytes has to go down by that much. Start with all on decode nodes
-  and on one node up to 32 requests, w13 from 48 requests on.
+  --kv-cache-memory-bytes has to go down by that much.
 """
 
 import functools
@@ -329,7 +328,7 @@ def pack_scales(weights) -> None:
     """Give one layer's expert weights a second copy of their block scales in 2 bits (no
     loss), which the decode kernel reads instead: 4% fewer bytes a launch. Runs at load,
     before the KV cache is sized and before graph capture."""
-    mode = os.environ.get("VLLM_KIMI_AKR_EXPERTS_SCALES2", "").strip().lower()
+    mode = os.environ.get("VLLM_KIMI_AKR_EXPERTS_SCALES2", "all").strip().lower()
     if mode in ("", *_OFF):
         return
     if mode not in ("w13", "all"):
