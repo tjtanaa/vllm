@@ -4,7 +4,13 @@
 
 One group a row takes a lower bound from a sample, packs the keys above it into LDS
 and chooses there. Exact, the same values as AITER's top_k_per_row_decode, whose time
-grows with the longest row. Off: VLLM_K3_DSA_TOPK_BOUND=0."""
+grows with the longest row. Off: VLLM_K3_DSA_TOPK_BOUND=0.
+
+`ShortLists`: in front of the rank merge the exact 2048 are not needed. The list then
+holds the keys over a bound at the rank's 512th key, and the merge
+(ops/third_party/topk_merge) gets the bound. Where a rank's bound lies over the global
+cut, the merge takes that rank's exact 2048 from the whole scores. The final slots are
+the same. Off: VLLM_K3_DSA_TOPK_512=0."""
 
 import ctypes
 import functools
@@ -40,7 +46,7 @@ class _Args(ctypes.Structure):
     _fields_ = (
         [(k, ctypes.c_void_p) for k in ["s", "ends", "oi", "ov"]]
         + [("wd", ctypes.c_long), ("os", ctypes.c_long), ("m", ctypes.c_int)]
-        + [("slow", ctypes.c_void_p)]
+        + [("slow", ctypes.c_void_p), ("bnd", ctypes.c_void_p)]
     )
 
 
@@ -61,10 +67,101 @@ def _serves(logits, lengths, out, values) -> bool:
     )
 
 
+class ShortLists:
+    """While it is entered, `select` may make a short list for a call of `rows` rows.
+    `given` then holds the call and its bounds, until the merge is launched."""
+
+    active: "ShortLists | None" = None
+
+    def __init__(self, rows: int):
+        self.rows = rows
+        self.given: tuple | None = None
+
+    def __enter__(self):
+        ShortLists.active = self
+        return self
+
+    def __exit__(self, *exc):
+        ShortLists.active = None
+
+
+@functools.cache
+def _merge_kernel():
+    from vllm.models.kimi_k3.amd.ops.third_party.topk_merge import gather_merge_bound
+
+    logger.info("DSA decode: lists down to the 512th key in front of the rank merge")
+    return gather_merge_bound.compile_topk_gather_merge()
+
+
+def short_lists(rows: int) -> "ShortLists | None":
+    """For a step whose merge is the amd-kernels one (akr_dsa.gather_merge)."""
+    from vllm.models.kimi_k3.amd import akr_dsa
+
+    if (
+        os.environ.get("VLLM_K3_DSA_TOPK_512", "1") == "0"
+        or akr_dsa.gather_merge_comm() is None
+        or not akr_dsa.on("GATHER_MERGE")
+        or _library() is None
+    ):
+        return None
+    return ShortLists(rows)
+
+
+def merge(gm, given, scores, local_idx, token_pages, slots, indptr, page, stride):
+    """The rank merge of short lists."""
+    from amd_kernels.common.tensor_shim import _run_compiled
+
+    logits, lengths, _, _, bounds = given
+    _run_compiled(
+        _merge_kernel(),
+        scores.data_ptr(),
+        local_idx.data_ptr(),
+        token_pages.data_ptr(),
+        slots.data_ptr(),
+        indptr.data_ptr(),
+        gm.ctl.data_ptr(),
+        gm.counts.data_ptr(),
+        logits.data_ptr(),
+        lengths.data_ptr(),
+        bounds.data_ptr(),
+        *gm.ptrs,
+        scores.shape[0],
+        gm.rank,
+        scores.stride(0),
+        local_idx.stride(0),
+        token_pages.stride(0),
+        page,
+        stride,
+        logits.stride(0),
+        torch.cuda.current_stream(scores.device),
+    )
+
+
+def warm_up(gm) -> None:
+    """Every rank, before the graphs: compiles the merge with one empty row."""
+    if short_lists(1) is None:
+        return
+    device = gm.device
+    scores = torch.full((1, K), float("-inf"), device=device)
+    places = torch.full((1, K), -1, dtype=torch.int32, device=device)
+    lengths = torch.full((1,), K, dtype=torch.int32, device=device)
+    pages = torch.zeros(1, K // 64, dtype=torch.int32, device=device)
+    slots = torch.empty(K, dtype=torch.int32, device=device)
+    indptr = torch.empty(2, dtype=torch.int32, device=device)
+    # a bound of 0: the list is the exact one
+    given = (scores, lengths, places, scores, torch.zeros_like(lengths))
+    merge(gm, given, scores, places, pages, slots, indptr, 64, 64)
+    torch.accelerator.synchronize(device)
+
+
 def select(logits, lengths, out, values) -> bool:
     """True: done. False: a call this kernel does not serve."""
     if not _serves(logits, lengths, out, values) or (lib := _library()) is None:
         return False
+    lists, bounds = ShortLists.active, None
+    if lists is not None and lists.rows == logits.shape[0]:
+        bounds = torch.empty(lists.rows, dtype=torch.int32, device=logits.device)
+        lists.given = (logits, lengths, out, values, bounds)
     args = _Args(
         logits.data_ptr(),
         lengths.data_ptr(),
@@ -74,9 +171,11 @@ def select(logits, lengths, out, values) -> bool:
         out.stride(0),
         logits.shape[0],
         None,
+        None if bounds is None else bounds.data_ptr(),
     )
     stream = torch.cuda.current_stream(logits.device).cuda_stream
-    error = lib.topk_bound(ctypes.byref(args), ctypes.c_void_p(stream))
+    launch = lib.topk_bound if bounds is None else lib.topk_bound_512
+    error = launch(ctypes.byref(args), ctypes.c_void_p(stream))
     if error:
         raise RuntimeError(f"topk_bound: HIP error {error}")
     return True

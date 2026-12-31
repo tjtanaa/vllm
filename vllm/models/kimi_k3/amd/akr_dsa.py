@@ -34,7 +34,7 @@ import torch
 
 from vllm.logger import init_logger
 
-from . import akr_config
+from . import akr_config, dsa_topk_bound
 
 logger = init_logger(__name__)
 
@@ -190,6 +190,7 @@ def _create_comms(want, rank, group, device, attn, world) -> None:
         ):
             _comms.gather_merge = gm.topk_gather_merge_comm(rank, group, device, **kw)
             _comms.gather_merge.warmup()
+            dsa_topk_bound.warm_up(_comms.gather_merge)
     if want["QGATHER"]:
         from amd_kernels.attention import mla_decode_common as mla
 
@@ -392,12 +393,16 @@ def gather_merge(
     token_pages: torch.Tensor,
     page_size: int,
     block_stride_rows: int,
+    lists: Any = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """``(slots, indptr)`` as ``merge_dcp_scores`` returns them, from this rank's
     local top-k ``scores`` / ``local_idx``; None when the call is not the
-    kernel's (the stock all-gather + merge run)."""
+    kernel's (the stock all-gather + merge run). ``lists``: dsa_topk_bound.ShortLists
+    of this step; a short list that this kernel does not take is made again in full."""
+    given = lists.given if lists is not None else None
     gm = _comms.gather_merge
     if gm is None or not on("GATHER_MERGE"):
+        assert given is None  # short_lists() asked the same
         return None
     from amd_kernels.collectives.topk_gather_merge_common import (
         topk_gather_merge_unsupported_reason,
@@ -410,8 +415,13 @@ def gather_merge(
     indptr = torch.empty(rows + 1, dtype=torch.int32, device=scores.device)
     args = (scores, local_idx, token_pages, slots, indptr, page_size, block_stride_rows)
     if _call_fallback("GATHER_MERGE", topk_gather_merge_unsupported_reason(gm, *args)):
+        if given is not None:
+            assert dsa_topk_bound.select(*given[:4])
         return None
-    gm(*args)
+    if given is not None:
+        dsa_topk_bound.merge(gm, given, *args)
+    else:
+        gm(*args)
     return slots, indptr
 
 

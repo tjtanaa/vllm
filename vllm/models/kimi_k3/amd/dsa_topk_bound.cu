@@ -6,6 +6,11 @@
 // Every key left out is < T0, and at least 2048 are not, so the result is
 // exact. Fewer than 2048 or more than CAP survivors (bad sample): exact rounds
 // over the whole row. Nothing is kept between launches.
+//
+// topk_bound_512: the bound aims at the rank's 512th key. Of 8 ranks, each
+// holds about 256 of the global 2048. At most 2048 keys over the bound: they
+// are the list, and bnd[row] tells the rank merge how far it reaches. More: the
+// exact 2048 as above, and bnd[row] is 0.
 #include <hip/hip_runtime.h>
 typedef __attribute__((ext_vector_type(4))) unsigned u4;
 #define D static __device__ __forceinline__
@@ -31,6 +36,7 @@ struct Args {
   long wd, os;
   int m;
   unsigned* slow;
+  unsigned* bnd;  // [m], topk_bound_512 only
 };
 struct L {
   unsigned H[NB];
@@ -264,7 +270,9 @@ D void whole(L& S, const float* s, int n, int* oi,
     }
   }
 }
-__global__ __launch_bounds__(TH) void topk_bound(Args A) {
+template <int WANT>
+__global__ __launch_bounds__(TH) void topk_bound_(Args A) {
+  constexpr bool SHORT = WANT < K;
   __shared__ __attribute__((aligned(16))) L S;
   const int t = threadIdx.x, row = blockIdx.x, n = min((long)A.ends[row], A.wd),
             nc = (n + U - 1) / U;
@@ -272,6 +280,7 @@ __global__ __launch_bounds__(TH) void topk_bound(Args A) {
   int* oi = A.oi + (long)row * A.os;
   float* ov = A.ov + (long)row * A.os;
   if (n <= K) {
+    if (SHORT && t == 0) A.bnd[row] = 0;
     UN for (int j = 0; j < K / TH; j++) {
       const int p = t + j * TH;
       oi[p] = p < n ? p : -1;
@@ -309,9 +318,10 @@ __global__ __launch_bounds__(TH) void topk_bound(Args A) {
       const float q = (top - x[i]) * sc;
       atomicAdd(&S.H[q < NB - 1.f ? (int)q : NB - 1], 1u);
     }
-    const float want = 4096.f * K / n;
+    const float want = 4096.f * WANT / n;
     unsigned bin, before, in;
-    find(S, (unsigned)(want + 4.f * sqrtf(want) + 4.f), bin, before, in);
+    find(S, (unsigned)(want + (SHORT ? 6.f : 4.f) * sqrtf(want) + 4.f), bin,
+         before, in);
     T0 = !good || bin >= NB - 1 ? -INFINITY : top - (bin + 1) / sc;
   }
   if (STOP == 1) {
@@ -345,6 +355,26 @@ __global__ __launch_bounds__(TH) void topk_bound(Args A) {
   if (STOP == 2) {
     if (t == 0) oi[0] = at;
     return;
+  }
+  if (SHORT) {
+    const bool cut = T0 > -INFINITY && at <= K;
+    // The merge compares the upper 20 bits of a key: from here on none is
+    // missing.
+    if (t == 0) A.bnd[row] = cut ? (okey(T0) >> 12) + 1 : 0u;
+    if (cut) {
+      typedef __attribute__((ext_vector_type(2))) unsigned u2;
+      u2 ip, vp;
+      UN for (int i = 0; i < 2; i++) {
+        const int q = t * 2 + i;
+        const bool h = q < (int)at;
+        const int g = h ? S.pos[q] : 0;
+        ip[i] = h ? g : -1;
+        vp[i] = h ? __builtin_bit_cast(unsigned, s[g]) : 0xff800000u;
+      }
+      ((u2*)oi)[t] = ip;
+      ((u2*)ov)[t] = vp;
+      return;
+    }
   }
   if (at < K || at > CAP) {
     if (t == 0 && A.slow) atomicAdd(A.slow, 1u);
@@ -418,6 +448,10 @@ __global__ __launch_bounds__(TH) void topk_bound(Args A) {
   put(S, k, p, st, oi, ov);
 }
 extern "C" int topk_bound(const Args* a, hipStream_t st) {
-  topk_bound<<<a->m, TH, 0, st>>>(*a);
+  topk_bound_<K><<<a->m, TH, 0, st>>>(*a);
+  return (int)hipGetLastError();
+}
+extern "C" int topk_bound_512(const Args* a, hipStream_t st) {
+  topk_bound_<512><<<a->m, TH, 0, st>>>(*a);
   return (int)hipGetLastError();
 }

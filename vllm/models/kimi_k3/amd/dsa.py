@@ -9,6 +9,7 @@ cache. The DeepGEMM-only 32/64 index-head zero padding is dropped: the ROCm
 indexer kernels take the native head count.
 """
 
+import contextlib
 import functools
 import math
 import os
@@ -60,7 +61,7 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_fp8_paged_mqa_logits,
 )
 
-from . import akr_dsa
+from . import akr_dsa, dsa_topk_bound
 from .ops import sp_own_inputs
 from .ops.fp4_indexer import (
     decode_layout,
@@ -320,8 +321,6 @@ def _select(logits, lengths, out, values=None):
         )
     elif values is not None:
         from aiter.ops.topk import top_k_per_row_decode
-
-        from vllm.models.kimi_k3.amd import dsa_topk_bound
 
         if dsa_topk_bound.select(logits, lengths, out, values):
             return
@@ -1253,31 +1252,38 @@ def _ms_indexer(
             ik = iv = index_q  # (unused by the prepped path)
         else:
             prepped = {}
-        _fp4_indexer(
-            index_q,
-            ik,
-            iv,
-            ind.k_cache.kv_cache,
-            topk,
-            ind.k_cache.prefix,
-            ind.max_model_len,
-            dcp.rank_in_group,
-            dcp.world_size,
-            ind.cp_interleave,
-            ind.indexer_weight_scale * ind.index_softmax_scale,
-            scores,
-            ind.fused_prep,
-            ind.k_index_norm.weight if fuse_norm else None,
-            ind.k_index_norm.bias if fuse_norm else None,
-            ind.k_index_norm.eps if fuse_norm else 0.0,
-            **prepped,
-        )
+        lists = dsa_topk_bound.short_lists(rows)
+        with contextlib.nullcontext() if lists is None else lists:
+            _fp4_indexer(
+                index_q,
+                ik,
+                iv,
+                ind.k_cache.kv_cache,
+                topk,
+                ind.k_cache.prefix,
+                ind.max_model_len,
+                dcp.rank_in_group,
+                dcp.world_size,
+                ind.cp_interleave,
+                ind.indexer_weight_scale * ind.index_softmax_scale,
+                scores,
+                ind.fused_prep,
+                ind.k_index_norm.weight if fuse_norm else None,
+                ind.k_index_norm.bias if fuse_norm else None,
+                ind.k_index_norm.eps if fuse_norm else 0.0,
+                **prepped,
+            )
         if st.q_lat is not None:
             # the query gather (main) and the score gather spin on their peers:
             # keep them apart
             aux.wait_event(st.ev_qg)
         merged = akr_dsa.gather_merge(
-            scores[:rows], topk[:rows], token_pages, mm.block_size, block_stride_rows
+            scores[:rows],
+            topk[:rows],
+            token_pages,
+            mm.block_size,
+            block_stride_rows,
+            lists,
         )
         if merged is not None:
             packed, indptr = merged
