@@ -13,8 +13,11 @@ that reads a state needs it whole:
   most 11 tokens before a block border; requests within `NEAR` tokens of one store all
   six states (in the kernel);
 - every step that `step` does not take is preceded by `fill`, which turns the records of
-  the accepted rows into states: from the metadata builder for the steps with a full
-  graph (`before_step`), from `KimiK3DeltaAttention._forward` for the others.
+  the accepted rows into states. The metadata builder does it before the forward
+  (`before_step`), except for the steps that `takes` leaves to `step`. If such a step
+  reaches `KimiK3DeltaAttention._forward` after all (no full graph, or `step` returned
+  None), the fill is done there. A graph of fewer rows holds no fill: `takes` sees the
+  graph's rows at capture and in the metadata of every step that replays it.
 
 Off switch: VLLM_KIMI_AKR_KDA_SIX_ROWS=0, read when a graph is captured. Without a build
 `step` returns None and the caller keeps the stock path.

@@ -11,7 +11,7 @@ from vllm import _custom_ops as ops
 from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.config import VllmConfig
 from vllm.distributed import divide
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -578,8 +578,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         if (
             self._kda_six_rows
             and num_accepted_tokens is not None
-            and forward_context.cudagraph_runtime_mode != CUDAGraphMode.FULL
-        ):  # with a full graph the metadata builder has done it
+            and kda_six_rows.takes(m, num_actual_tokens)
+        ):  # the metadata builder has done it before every other step
             kda_six_rows.fill([recurrent_state], m)
 
         if g1 is None:
