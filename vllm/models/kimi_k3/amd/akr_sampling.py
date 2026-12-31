@@ -26,7 +26,7 @@
 import torch
 
 from vllm.logger import init_logger
-from vllm.models.kimi_k3.amd import akr_config, akr_nonlayer
+from vllm.models.kimi_k3.amd import akr_config, akr_nonlayer, akr_own_columns
 
 logger = init_logger(__name__)
 
@@ -199,6 +199,8 @@ def setup_speculator(spec) -> None:
         max_rows,
         spec.max_num_reqs,
     )
+    # each rank's own vocabulary columns in the chain and in the verification
+    akr_own_columns.install(spec)
 
 
 def markov_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:

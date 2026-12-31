@@ -37,6 +37,7 @@ SWITCHES: dict[str, tuple[str, bool]] = {
     "SHARDED": ("sampling", False),
     "TOPP": ("sampling", True),
     "MARKOV": ("sampling", True),
+    "OWN_COLUMNS": ("sampling", True),
     "CTXPROJ": ("draft", True),
     "DMLP": ("draft", True),
     "DMLA": ("draft", True),
