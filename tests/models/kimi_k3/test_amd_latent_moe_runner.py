@@ -431,7 +431,10 @@ def test_sharded_tail_tp4_writes_only_its_own_shard() -> None:
 
 @multi_gpu_test(num_gpus=4)
 @pytest.mark.parametrize("experts_tp", [2, 1])
-def test_split_routed_experts_match_all_experts(experts_tp: int) -> None:
+def test_split_routed_experts_match_all_experts(
+    experts_tp: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     _run_ranks(
         "split_experts_match_all_experts", 4, {ParallelGroup.ROUTED_EXPERT: experts_tp}
     )

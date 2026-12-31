@@ -135,6 +135,7 @@ def build_weight_cache_key(
         dp_rank=dp_rank,
         is_draft=is_draft,
         enable_expert_parallel=parallel_config.enable_expert_parallel,
+        tp_group_sizes=parallel_config.tensor_parallel_group_sizes,
         expert_placement_strategy=parallel_config.expert_placement_strategy,
         kernel_config=vllm_config.kernel_config,
         engram_cpu_offload=bool(engram_config and engram_config.cpu_offload),

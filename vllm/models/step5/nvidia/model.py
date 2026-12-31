@@ -1793,7 +1793,7 @@ class Step5MoE(nn.Module):
         )
         # Step5 selects experts with a correction bias but computes routed
         # weights from the unbiased sigmoid scores.
-        expert_kwargs = dict(
+        expert_kwargs: dict[str, Any] = dict(
             num_experts=config.moe_num_experts,
             top_k=config.moe_top_k,
             hidden_size=config.hidden_size,

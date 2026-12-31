@@ -61,7 +61,7 @@ from .model import ModelConfig
 from .model_share import ModelShareConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
-from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig, ParallelGroup
+from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
@@ -3461,9 +3461,6 @@ class VllmConfig:
                     "decode_backend=latency_specialized."
                 )
             self.additional_config = {**extra, "decode_backend": "latency_specialized"}
-        groups = self.parallel_config.tensor_parallel_group_sizes
-        if self.kernel_config.monokernel and ParallelGroup.ROUTED_EXPERT in groups:
-            raise ValueError("-tp.routed_expert does not support --monokernel.")
 
     def _resolve_mm_encoder_only(self) -> None:
         """Enable encoder-only mode for a dedicated EC producer."""

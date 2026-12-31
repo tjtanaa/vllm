@@ -55,6 +55,7 @@ def make_parallel_config(
     pcp_size: int | None,
     is_sequence_parallel: bool,
     parallel_config: ParallelConfig,
+    parallel_group: ParallelGroup | None = None,
 ) -> FusedMoEParallelConfig:
     tp_size_ = (
         tp_size if tp_size is not None else get_tensor_model_parallel_world_size()
@@ -71,7 +72,7 @@ def make_parallel_config(
         vllm_parallel_config=parallel_config,
     )
 
-    experts_tp = get_tp_group_override(ParallelGroup.ROUTED_EXPERT)
+    experts_tp = get_tp_group_override(parallel_group)
     if experts_tp is not None:
         # Ranks with the same slice hold different experts.
         num_groups = tp_size_ // experts_tp.world_size
@@ -121,6 +122,7 @@ def FusedMoEFactory(
     tp_size: int | None = None,
     dp_size: int | None = None,
     pcp_size: int | None = None,
+    parallel_group: ParallelGroup | None = None,
     prefix: str = "",
     custom_routing_function: Callable | None = None,
     router: FusedMoERouter | None = None,
@@ -198,6 +200,7 @@ def FusedMoEFactory(
         tp_size: Tensor parallelism size (None = use global default)
         dp_size: Data parallelism size (None = use global default)
         pcp_size: Pipeline context parallelism size (None = use global default)
+        parallel_group: Group whose own TP size the experts follow (None = model TP)
         prefix: Layer name prefix for weight loading
         custom_routing_function: Custom routing function override
         router: Pre-configured router instance (None = create default)
@@ -274,7 +277,14 @@ def FusedMoEFactory(
         pcp_size=pcp_size,
         is_sequence_parallel=is_sequence_parallel,
         parallel_config=vllm_config.parallel_config,
+        parallel_group=parallel_group,
     )
+    if (
+        moe_parallel_config.splits_experts_in_tp
+        and quant_config is not None
+        and quant_config.get_name() == "online"
+    ):
+        raise ValueError("-tp.routed_expert does not support online quantization.")
 
     # Resolve the deferred all-reduce request against the parallel config.
     skip_final_all_reduce = (
@@ -292,8 +302,6 @@ def FusedMoEFactory(
             fuse_shared_experts,
         )
     )
-    if num_fused_shared_experts > 0 and moe_parallel_config.splits_experts_in_tp:
-        raise ValueError("-tp.routed_expert does not support fused shared experts.")
     expert_substitution = make_expert_substitution(
         vllm_config.model_config, layer_name, num_experts, hidden_size, params_dtype
     )

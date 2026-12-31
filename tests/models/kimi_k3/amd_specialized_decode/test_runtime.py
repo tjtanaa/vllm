@@ -70,6 +70,7 @@ def _vllm_config(**over) -> SimpleNamespace:
         additional_config={"decode_backend": "latency_specialized"},
         parallel_config=SimpleNamespace(
             tensor_parallel_size=8,
+            tensor_parallel_group_sizes={},
             pipeline_parallel_size=1,
             data_parallel_size=1,
             enable_expert_parallel=False,
@@ -369,6 +370,10 @@ def test_mla_without_m1_runs_vllm_ops(on_mi355x, monkeypatch, over, env, why):
     "over, reason",
     [
         ({"parallel_config.tensor_parallel_size": 4}, "TP 4"),
+        (
+            {"parallel_config.tensor_parallel_group_sizes": {"routed_expert": 4}},
+            "-tp.routed_expert",
+        ),
         ({"parallel_config.pipeline_parallel_size": 2}, "pipeline parallelism"),
         ({"parallel_config.decode_context_parallel_size": 2}, "other than 1 or 8"),
         ({"parallel_config.decode_context_parallel_size": 4}, "other than 1 or 8"),

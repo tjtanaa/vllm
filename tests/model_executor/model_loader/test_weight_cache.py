@@ -1133,6 +1133,8 @@ def test_weight_cache_key_distinguishes_dp_ranks():
     assert key.mismatched_fields(replace(key, engram_dp_shared_memory=True)) == [
         "engram_dp_shared_memory"
     ]
+    split = replace(key, tp_group_sizes=(("routed_expert", 4),))
+    assert key.mismatched_fields(split) == ["tp_group_sizes"]
 
 
 @pytest.mark.parametrize("hf_quant_config", [None, {"quant_algo": "NVFP4"}])

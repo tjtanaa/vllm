@@ -256,7 +256,7 @@ class SubstitutedRoutedExperts(RoutedExperts):
                     "fused shared experts",
                     self.expert_map_manager.num_fused_shared_experts > 0,
                 ),
-                ("expert parallelism", parallel_config.use_ep),
+                ("expert parallelism", parallel_config.ep_size > 1),
                 ("data parallelism", parallel_config.dp_size > 1),
                 ("prefill context parallelism", parallel_config.pcp_size > 1),
                 ("sequence parallelism", parallel_config.is_sequence_parallel),

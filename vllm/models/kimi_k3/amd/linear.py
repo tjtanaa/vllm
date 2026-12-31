@@ -10,7 +10,12 @@ from torch import nn
 
 from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    CacheConfig,
+    ParallelGroup,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.distributed import (
     get_dcp_group,
     get_pp_group,
@@ -324,11 +329,12 @@ class KimiMoE(nn.Module):
             config, "min_moe_intermediate_per_partition", 256
         )
         enable_ep = get_current_vllm_config().parallel_config.enable_expert_parallel
-        if self.tp_size > 1 and not enable_ep:
-            moe_intermediate_per_partition = moe_intermediate_size // self.tp_size
+        experts_tp = get_tp_group(ParallelGroup.ROUTED_EXPERT).world_size
+        if experts_tp > 1 and not enable_ep:
+            moe_intermediate_per_partition = moe_intermediate_size // experts_tp
             if moe_intermediate_per_partition < min_moe_intermediate_per_partition:
                 self.padded_moe_intermediate_size = (
-                    min_moe_intermediate_per_partition * self.tp_size
+                    min_moe_intermediate_per_partition * experts_tp
                 )
         activation_situ_beta = (
             config.activation_situ_beta if config.hidden_act == "situ" else None
@@ -431,6 +437,7 @@ class KimiMoE(nn.Module):
             self.routed_output_transform = None
 
         self.experts = FusedMoEFactory(
+            parallel_group=ParallelGroup.ROUTED_EXPERT,
             shared_experts=self.shared_experts,
             num_experts=num_experts,
             top_k=num_experts_per_token,

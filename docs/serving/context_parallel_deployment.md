@@ -157,7 +157,7 @@ Each group inherits the settings it shares with its parent. An explicit size on 
 
 `-pcp.attention` splits the model's TP ranks, so `tp.attention × pcp.attention = tp`. Setting either one also sets the other.
 
-`-tp.routed_expert N` lets only `N` of the TP ranks share each routed expert, so every rank holds fewer but wider experts for the same memory. It suits prefill-only servers, because decode steps can get slower. It needs ROCm with AITER's MoE kernels, and does not combine with DP, PCP, or expert parallelism.
+`-tp.routed_expert N` lets only `N` of the TP ranks share each routed expert, so every rank holds fewer but wider experts for the same memory. It suits prefill-only servers, because decode steps can get slower. Only Kimi-K3 on ROCm with AITER's MoE kernels supports it, and it does not combine with DP, PCP, expert parallelism, or online quantization.
 
 Support for group overrides depends on the model and attention backend. Startup fails if no layer uses an override, or logs a warning with pipeline parallelism. A backend that cannot split a step by token, or gains nothing from it, ignores `-pcp.attention`.
 

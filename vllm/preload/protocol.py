@@ -26,7 +26,13 @@ import torch
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 import vllm.version
-from vllm.config import CacheConfig, KernelConfig, ModelConfig, VllmConfig
+from vllm.config import (
+    CacheConfig,
+    KernelConfig,
+    ModelConfig,
+    ParallelGroup,
+    VllmConfig,
+)
 from vllm.config.utils import normalize_value
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.platforms import current_platform
@@ -343,6 +349,7 @@ class WeightCacheKey:
     dp_size: int = 1
     dp_rank: int = 0
     enable_expert_parallel: bool = False
+    tp_group_sizes: tuple[tuple[str, int], ...] = ()
     expert_placement_strategy: str = "linear"
     moe_backend: str = "auto"
     """Kernel backends pick the processed weight layout (e.g. shuffled or
@@ -375,6 +382,7 @@ class WeightCacheKey:
         dp_size: int = 1,
         dp_rank: int = 0,
         enable_expert_parallel: bool = False,
+        tp_group_sizes: dict[ParallelGroup, int] | None = None,
         expert_placement_strategy: str = "linear",
         kernel_config: KernelConfig | None = None,
         engram_cpu_offload: bool = False,
@@ -428,6 +436,7 @@ class WeightCacheKey:
             dp_size=dp_size,
             dp_rank=dp_rank,
             enable_expert_parallel=enable_expert_parallel,
+            tp_group_sizes=tuple(sorted((tp_group_sizes or {}).items())),
             expert_placement_strategy=expert_placement_strategy,
             moe_backend=kernel_config.moe_backend,
             linear_backend=kernel_config.linear_backend,

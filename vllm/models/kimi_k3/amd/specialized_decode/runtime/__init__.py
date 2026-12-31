@@ -142,7 +142,7 @@ def unsupported(vllm_config) -> list[str]:
     Default-deny: every feature below is refused, the kernels serve none of them.
     What only M1 needs is not refused at DCP8 (`m1_reasons`)."""
     import vllm.envs as envs
-    from vllm.config import CompilationMode
+    from vllm.config import CompilationMode, ParallelGroup
     from vllm.model_executor.layers.mamba.mamba_utils import (
         MambaStateDtypeCalculator,
     )
@@ -159,6 +159,10 @@ def unsupported(vllm_config) -> list[str]:
         (pc.pipeline_parallel_size != 1, "pipeline parallelism"),
         (pc.data_parallel_size != 1, "data parallelism"),
         (pc.enable_expert_parallel, "expert parallelism"),
+        (
+            pc.tensor_parallel_group_sizes.get(ParallelGroup.ROUTED_EXPERT, TP) != TP,
+            "-tp.routed_expert",
+        ),
         (pc.enable_eplb, "EPLB"),
         (
             pc.decode_context_parallel_size not in DCP_SIZES,
