@@ -121,6 +121,43 @@ def test_top_k_of_own_rows_needs_the_kv_gather(step):
     assert sq.own_topk_rows("index", T, {"mla": md}) is None
 
 
+@pytest.mark.parametrize("nd", [0, 1, 3])
+def test_few_launches_write_the_same_rows(step, monkeypatch, nd):
+    """Off and on give the same own rows; a step that does not fill `out` clears it."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers import mla
+    from vllm.v1.attention.backends.mla import rocm_aiter_mla_sparse as backend
+
+    def sparse_attention(q, kv, out, scale, indptr, packed, **_):
+        out.copy_(q[..., : out.shape[2]] + packed[:, None, :1])
+
+    monkeypatch.setattr(rocm_aiter_ops, "triton_sparse_mla_fwd", sparse_attention)
+    monkeypatch.setattr(backend, "_compact_dcp_indices", lambda idx: (None, idx))
+    monkeypatch.setattr(mla, "mla_output_gate", lambda a, g, fused: a * g.sigmoid())
+    torch.manual_seed(0)
+    st, w = step.state, step.state["w"]
+    st["q_c"], st["x"] = torch.randn(T, HIDDEN), torch.randn(T, HIDDEN)
+    for name in ("q_t", "g_t"):
+        w[name] = torch.randn_like(w[name])
+    w["o_t"], w["uv"] = torch.randn(HIDDEN, HIDDEN), torch.randn(HEADS, 2, DIM)
+    idx = torch.arange(T - nd, dtype=torch.float32)[:, None]
+
+    def run(few):
+        monkeypatch.setenv("VLLM_K3_SP_DSA_FEW_LAUNCHES", few)
+        st["out"].fill_(float("nan"))
+        ml, md = step.attention(None)
+        md.num_decode_tokens, md.attn_out_dtype = nd, torch.float32
+        ml.impl.kv_lora_rank, ml.impl.qk_rope_head_dim, ml.impl.scale = 2, 2, 1.0
+        ml.impl.kv_cache_dtype = "auto"
+        sq.enter(ml, st["q"], md, None, None)
+        assert sq.attend(ml.impl, torch.zeros(T, DIM), idx, md, None)
+        return st["out"].clone()
+
+    old, new = run("0"), run("1")
+    assert not old.isnan().any()
+    torch.testing.assert_close(new, old)
+
+
 def test_dropping_the_graphs_drops_the_registered_calls(monkeypatch):
     from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
 

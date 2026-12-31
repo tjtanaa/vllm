@@ -7,6 +7,7 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.distributed import get_dcp_group
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
@@ -487,7 +488,11 @@ def prefill_indexer(
             k=out.shape[1],
         )
         # The public Kimi indexer output uses sequence-relative global IDs.
-        selected.copy_(torch.where(selected >= 0, selected - starts[:, None], -1))
+        if envs.VLLM_K3_SP_DSA_FEW_LAUNCHES:
+            # An unused slot is -1 and starts are >= 0: it stays below 0.
+            selected.sub_(starts[:, None]).clamp_(min=-1)
+        else:
+            selected.copy_(torch.where(selected >= 0, selected - starts[:, None], -1))
     if output_slice is not None:
         return
     if pending is not None:

@@ -235,6 +235,14 @@ def _gate(layer, a: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     return mla_output_gate(a.contiguous(), gate, True)
 
 
+def _own_rows(x: torch.Tensor, sl, oi: torch.Tensor | None) -> torch.Tensor:
+    """x[oi], or if oi is None the same rows [a, b) of `sl` without an index."""
+    if oi is not None:
+        return x.index_select(0, oi)
+    parts = [x[a:b] for a, b in sl if b > a]
+    return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+
 def taking() -> bool:
     return _rt is not None and _rt["fast"]
 
@@ -305,18 +313,21 @@ def enter(ml, q: torch.Tensor, md, q_rep, quant_key) -> torch.Tensor:
         return q
     if nd:
         q[:nd] = F.linear(q_c[:nd], layer.q_b_proj.weight).view(nd, h, qk)
-    st["out"].zero_()
     sl = [(min(max(a, nd), T), min(max(b, nd), T)) for a, b in st["sl"]]
-    oi = torch.cat([torch.arange(a, b, device=q.device) for a, b in sl])
-    n = oi.numel()
+    n = sum(b - a for a, b in sl)
+    if n < st["out"].shape[0] or not envs.VLLM_K3_SP_DSA_FEW_LAUNCHES:
+        st["out"].zero_()  # else `attend` writes every row
+    oi = None
+    if not envs.VLLM_K3_SP_DSA_FEW_LAUNCHES:
+        oi = torch.cat([torch.arange(a, b, device=q.device) for a, b in sl])
     if n:
         P, L, Rp = ml.qk_nope_head_dim, ml.kv_lora_rank, ml.qk_rope_head_dim
         heads = w["uk"].shape[0]
-        qf = torch.mm(q_c.index_select(0, oi), w["q_t"]).view(n, heads, P + Rp)
+        qf = torch.mm(_own_rows(q_c, sl, oi), w["q_t"]).view(n, heads, P + Rp)
         qa = torch.empty(n, heads, L + Rp, dtype=qf.dtype, device=q.device)
         torch.bmm(qf[..., :P].transpose(0, 1), w["uk"], out=qa[..., :L].transpose(0, 1))
         qa[..., L:] = qf[..., P:]
-        r.update(q=qa, gate=torch.mm(st["x"].index_select(0, oi), w["g_t"]))
+        r.update(q=qa, gate=torch.mm(_own_rows(st["x"], sl, oi), w["g_t"]))
     r.update(sl=sl, oi=oi, n=n)
     _rt = r
     logger.info_once(
@@ -339,7 +350,10 @@ def attend(impl, gathered: torch.Tensor, idx: torch.Tensor, md, layer) -> bool:
         return True
     w, q, dev = st["w"], r["q"], gathered.device
     heads, lat = q.shape[1], impl.kv_lora_rank
-    indptr, packed = be._compact_dcp_indices(idx.index_select(0, r["oi"] - r["nd"]))
+    oi, nd = r["oi"], r["nd"]
+    sl = [(a - nd, b - nd) for a, b in r["sl"]]
+    own_idx = _own_rows(idx, sl, None if oi is None else oi - nd)
+    indptr, packed = be._compact_dcp_indices(own_idx)
     o = torch.empty(n, heads, lat, dtype=md.attn_out_dtype, device=dev)
     if getattr(impl, "kv_per_tensor", False):
         # 576 B per-tensor fp8 rows: the FlyDSL fp8 kernel with an fp8 query,
@@ -380,9 +394,13 @@ def attend(impl, gathered: torch.Tensor, idx: torch.Tensor, md, layer) -> bool:
     torch.bmm(o.transpose(0, 1), w["uv"], out=v.transpose(0, 1))
     from vllm.model_executor.layers.mla import mla_output_gate
 
-    fin = torch.mm(mla_output_gate(v.view(n, -1), r["gate"], True), w["o_t"])
+    gated = mla_output_gate(v.view(n, -1), r["gate"], True)
     r["q"] = r["gate"] = None
     out, p = st["out"], 0
+    if envs.VLLM_K3_SP_DSA_FEW_LAUNCHES and n == out.shape[0]:
+        torch.mm(gated, w["o_t"], out=out)  # every row, in the order of `out`
+        return True
+    fin = torch.mm(gated, w["o_t"])
     for j, ((a0, _), (a, b)) in enumerate(zip(st["sl"], r["sl"])):
         lo = j * st["cr"] + a - a0
         out[lo : lo + (b - a)] = fin[p : p + (b - a)]
