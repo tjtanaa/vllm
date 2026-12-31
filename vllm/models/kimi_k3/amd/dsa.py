@@ -321,6 +321,10 @@ def _select(logits, lengths, out, values=None):
     elif values is not None:
         from aiter.ops.topk import top_k_per_row_decode
 
+        from vllm.models.kimi_k3.amd import dsa_topk_bound
+
+        if dsa_topk_bound.select(logits, lengths, out, values):
+            return
         top_k_per_row_decode(
             logits, 1, lengths, out, rows, *logits.stride(), k, values=values
         )
