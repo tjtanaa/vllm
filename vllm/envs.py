@@ -256,6 +256,8 @@ if TYPE_CHECKING:
     VLLM_K3_SP_DSA_STREAM_MIN_ROWS: int = 624
     VLLM_K3_SP_PROJ_STREAM_MIN_ROWS: int = 1024
     VLLM_K3_SP_GATE_STREAM_MIN_ROWS: int = 0
+    VLLM_K3_SP_EXPERT_SUM_STREAM_MIN_ROWS: int = 3072
+    VLLM_K3_SP_EXPERT_ONE_RCP: bool = True
     VLLM_ROCM_K31_MEGA_MOE_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS: int = 1024
@@ -2014,6 +2016,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # hide only in long steps: 1760 is the step of 14080 tokens of 8 GPUs.
     "VLLM_K3_SP_GATE_STREAM_MIN_ROWS": lambda: int(
         os.getenv("VLLM_K3_SP_GATE_STREAM_MIN_ROWS", "0")
+    ),
+    # Kimi-K3 MXFP4 experts in prefill (ops/expert_prefill.py). Top-16 sum with
+    # AITER's non-temporal loads from this many rows on, same bits. 0: off.
+    "VLLM_K3_SP_EXPERT_SUM_STREAM_MIN_ROWS": lambda: int(
+        os.getenv("VLLM_K3_SP_EXPERT_SUM_STREAM_MIN_ROWS", "3072")
+    ),
+    # Part 1 (gate and up) with one reciprocal an output. 0: AITER's kernel.
+    "VLLM_K3_SP_EXPERT_ONE_RCP": lambda: bool(
+        int(os.getenv("VLLM_K3_SP_EXPERT_ONE_RCP", "1"))
     ),
     "VLLM_K3_SP_PREFILL_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_K3_SP_PREFILL_MIN_TOKENS", "4096")

@@ -1472,6 +1472,9 @@ def forward(
         _state = _SPState(cdiv(max(mnbt, rows), _ROW_ALIGN) * _ROW_ALIGN)
         _keep_tails(_state, model)
         _state.stream = _weight_stream(_state, model)
+        from vllm.models.kimi_k3.amd.ops import expert_prefill
+
+        expert_prefill.install()
     sp = _state
     sp.early = None
     sp.comm.begin_forward()
