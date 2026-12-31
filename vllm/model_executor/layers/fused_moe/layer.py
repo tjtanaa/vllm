@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import torch
 
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import ParallelConfig, get_current_vllm_config
+from vllm.config import ParallelConfig, ParallelGroup, get_current_vllm_config
 from vllm.distributed import (
     divide,
     get_dp_group,
@@ -15,6 +16,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.distributed.eplb.eplb_state import EplbLayerState
+from vllm.distributed.parallel_state import get_tp_group_override
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -68,6 +70,18 @@ def make_parallel_config(
         sp_size_=sp_size,
         vllm_parallel_config=parallel_config,
     )
+
+    experts_tp = get_tp_group_override(ParallelGroup.ROUTED_EXPERT)
+    if experts_tp is not None:
+        # Ranks with the same slice hold different experts.
+        num_groups = tp_size_ // experts_tp.world_size
+        moe_parallel_config = replace(
+            moe_parallel_config,
+            tp_size=experts_tp.world_size,
+            tp_rank=experts_tp.rank_in_group,
+            ep_size=num_groups,
+            ep_rank=moe_parallel_config.tp_rank % num_groups,
+        )
 
     assert moe_parallel_config.is_sequence_parallel == is_sequence_parallel
 
@@ -278,6 +292,8 @@ def FusedMoEFactory(
             fuse_shared_experts,
         )
     )
+    if num_fused_shared_experts > 0 and moe_parallel_config.splits_experts_in_tp:
+        raise ValueError("-tp.routed_expert does not support fused shared experts.")
     expert_substitution = make_expert_substitution(
         vllm_config.model_config, layer_name, num_experts, hidden_size, params_dtype
     )

@@ -50,6 +50,7 @@ class ParallelGroup(enum.StrEnum):
     Q_PROJ = "q_proj"
     ATTENTION = "attention"
     INDEXER = "attention.indexer"
+    ROUTED_EXPERT = "routed_expert"
 
     @classmethod
     def _missing_(cls, value: object) -> "ParallelGroup | None":
@@ -911,6 +912,13 @@ class ParallelConfig:
         attn_tp = tp_groups.pop(attention, None)
         if attn_tp and attn_tp * pcp_groups.setdefault(attention, tp // attn_tp) != tp:
             raise ValueError("tp.attention x pcp.attention must equal tp.")
+        experts = ParallelGroup.ROUTED_EXPERT
+        if experts in pcp_groups or experts in dcp_groups:
+            raise ValueError("Use -tp.routed_expert to split the routed experts.")
+        if tp_groups.get(experts, tp) != tp and (
+            self.enable_expert_parallel or self.data_parallel_size > 1 or pcp > 1
+        ):
+            raise ValueError("-tp.routed_expert requires dp=1, pcp=1 and no EP.")
         for axis, groups in (("tp", tp_groups), ("pcp", pcp_groups)):
             for group, size in groups.items():
                 if tp % size:

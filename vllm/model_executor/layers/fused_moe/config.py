@@ -1090,6 +1090,12 @@ class FusedMoEParallelConfig:
         return self.sp_size > 1
 
     @property
+    def splits_experts_in_tp(self) -> bool:
+        """Whether subgroups of the TP ranks hold different experts, and the TP
+        all-reduce combines them (`-tp.routed_expert`)."""
+        return self.ep_size > 1 and not self.use_ep
+
+    @property
     def use_all2all_kernels(self):
         return self.use_ep and (
             self.dp_size > 1 or self.pcp_size > 1 or self.is_sequence_parallel

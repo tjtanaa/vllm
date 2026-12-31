@@ -20,6 +20,12 @@ from tests.utils import (
     multi_gpu_marks,
     multi_gpu_test,
 )
+from vllm.config import (
+    ParallelConfig,
+    ParallelGroup,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.distributed import get_tp_group
 from vllm.model_executor.layers.fused_moe.runner import moe_runner
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -234,7 +240,12 @@ def _check_writes_only_its_own_shard(
     torch.testing.assert_close(local[:, end:], before[:, end:], atol=0, rtol=0)
 
 
-def _kimi_k3_moe(prefix: str, tp_world: int, num_experts: int = 896) -> KimiMoE:
+def _kimi_k3_moe(
+    prefix: str,
+    tp_world: int,
+    num_experts: int = 896,
+    expert_weights: dict[str, torch.Tensor] | None = None,
+) -> KimiMoE:
     from vllm.model_executor.layers.quantization.base_config import (
         QuantizeMethodBase,
     )
@@ -260,6 +271,8 @@ def _kimi_k3_moe(prefix: str, tp_world: int, num_experts: int = 896) -> KimiMoE:
             param.data.fill_(1.0 if "norm" in name else 0.0)
         else:
             param.data.normal_(0.0, param.shape[-1] ** -0.5)
+    if expert_weights is not None:
+        list(moe.experts.routed_experts.load_weights(expert_weights.items()))
     for module in moe.modules():
         quant_method = getattr(module, "quant_method", None)
         if isinstance(quant_method, QuantizeMethodBase):
@@ -302,6 +315,51 @@ def _check_merged_front_matches_unmerged(
         assert other.merged_front_weight is None
 
 
+def _check_split_experts_match_all_experts(
+    device: torch.device, tp_world: int, rank: int
+) -> None:
+    from vllm.config import get_current_vllm_config
+    from vllm.distributed.parallel_state import only_parallel_groups_of
+    from vllm.forward_context import set_forward_context
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    vllm_config = get_current_vllm_config()
+    experts_tp = vllm_config.parallel_config.tensor_parallel_group_sizes[
+        ParallelGroup.ROUTED_EXPERT
+    ]
+    init_workspace_manager(device.index)
+    torch.set_default_dtype(DTYPE)
+    num_experts, inter = 32, 384 * tp_world
+    with (
+        set_forward_context(None, vllm_config),
+        torch.device(device),
+        torch.inference_mode(),
+    ):
+        torch.manual_seed(1)
+        weights = {
+            f"{expert}.{name}.weight": torch.randn(shape) * shape[1] ** -0.5
+            for expert in range(num_experts)
+            for name, shape in (
+                ("gate_proj", (inter, LATENT_SIZE)),
+                ("up_proj", (inter, LATENT_SIZE)),
+                ("down_proj", (LATENT_SIZE, inter)),
+            )
+        }
+        with only_parallel_groups_of(ParallelConfig()):
+            stock = _kimi_k3_moe("model.layers.0.mlp", tp_world, num_experts, weights)
+        split = _kimi_k3_moe("model.layers.1.mlp", tp_world, num_experts, weights)
+        config = split.experts.moe_config
+        assert config.num_local_experts == num_experts * experts_tp // tp_world
+        assert config.intermediate_size_per_partition == inter // experts_tp
+        for num_tokens in (1, 64, 4096):
+            torch.manual_seed(num_tokens)
+            x = torch.randn(num_tokens, HIDDEN_SIZE)
+            ref = stock(x)
+            torch.testing.assert_close(
+                split(x), ref, atol=2**-6 * ref.abs().max().item(), rtol=0
+            )
+
+
 _CHECKS = {
     "matches_replicated": _check_matches_replicated,
     "matches_replicated_ep": _check_matches_replicated_under_ep,
@@ -309,23 +367,33 @@ _CHECKS = {
     "unfused_gathers": _check_unfused_tail_gathers_full_hidden,
     "own_shard_only": _check_writes_only_its_own_shard,
     "merged_front_matches_unmerged": _check_merged_front_matches_unmerged,
+    "split_experts_match_all_experts": _check_split_experts_match_all_experts,
 }
 
 
-def _worker(local_rank: int, world_size: int, port: str, check: str) -> None:
+def _worker(
+    local_rank: int, world_size: int, port: str, check: str, tp_groups: dict
+) -> None:
     device = torch.device(f"cuda:{local_rank}")
     torch.accelerator.set_device_index(device)
-    with ensure_current_vllm_config():
+    config = VllmConfig(
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=world_size,
+            tensor_parallel_group_sizes=tp_groups,
+            distributed_executor_backend="mp",
+        )
+    )
+    with set_current_vllm_config(config) if tp_groups else ensure_current_vllm_config():
         init_test_distributed_environment(
             world_size, 1, local_rank, port, local_rank=local_rank
         )
         _CHECKS[check](device, world_size, local_rank)
 
 
-def _run_ranks(check: str, tp_size: int) -> None:
+def _run_ranks(check: str, tp_size: int, tp_groups: dict | None = None) -> None:
     spawn(
         _worker,
-        args=(tp_size, str(get_open_port()), check),
+        args=(tp_size, str(get_open_port()), check, tp_groups or {}),
         nprocs=tp_size,
         join=True,
     )
@@ -359,6 +427,14 @@ def test_presharded_unfused_tail_gathers_the_full_hidden_dim() -> None:
 @multi_gpu_test(num_gpus=4)
 def test_sharded_tail_tp4_writes_only_its_own_shard() -> None:
     _run_ranks("own_shard_only", 4)
+
+
+@multi_gpu_test(num_gpus=4)
+@pytest.mark.parametrize("experts_tp", [2, 1])
+def test_split_routed_experts_match_all_experts(experts_tp: int) -> None:
+    _run_ranks(
+        "split_experts_match_all_experts", 4, {ParallelGroup.ROUTED_EXPERT: experts_tp}
+    )
 
 
 def _runner(**attrs) -> ROCmLatentMoERunner:

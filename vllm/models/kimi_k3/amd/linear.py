@@ -457,10 +457,8 @@ class KimiMoE(nn.Module):
         if (
             isinstance(self.routed_expert_down_proj, KimiRoutedInputLinear)
             and not moe_parallel.is_sequence_parallel
-            and moe_parallel.dp_size
-            == moe_parallel.pcp_size
-            == moe_parallel.ep_size
-            == 1
+            and not moe_parallel.use_ep
+            and moe_parallel.dp_size == moe_parallel.pcp_size == 1
         ):
             # The sharded path adds an all_gather, so all ranks must take it or none.
             self.routed_expert_down_proj.enable_token_sharding()
@@ -488,7 +486,7 @@ class KimiMoE(nn.Module):
             or runner.moe_config.is_sequence_parallel
             or runner.moe_config.dp_size > 1
             or runner.moe_config.pcp_size > 1
-            or runner.moe_config.ep_size > 1
+            or runner.moe_config.use_ep
             or not runner._tail_shardable
             or runner._fused_output_is_reduced
             or runner._quant_method.has_unpadded_output

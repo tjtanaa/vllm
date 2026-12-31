@@ -2477,6 +2477,7 @@ def test_unsupported_q_proj_pcp_fails(sizes):
         ({"dcp": {"attention": 4, "attention.indexer": 1}}, "indexer", (1, 1, 1)),
         ({"pcp": {"attention": 4}}, "attention", (1, 4, 1)),
         ({"tp": {"attention": 2}}, "attention", (2, 2, 1)),
+        ({"tp": {"routed_expert": 2}}, "routed_expert", (2, 1, 1)),
         ({"tp": {"attention": 1}, "pcp": {"q_proj": 4}}, "attention", (1, 4, 1)),
         ({"pcp": {"attention": 4}}, "indexer", (1, 1, 1)),
     ],
@@ -2497,6 +2498,9 @@ def test_parallel_group_sizes_override_model_wide_sizes(sizes, group, expected):
         ({"pcp": {"attention": 3}}, "pcp.attention=3 must divide tp=4"),
         ({"pcp": {"attention": 4}, "model_pcp": 2}, "requires pcp=1"),
         ({"tp": {"attention": 1}, "pcp": {"attention": 2}}, "must equal tp"),
+        ({"tp": {"routed_expert": 3}}, "tp.routed_expert=3 must divide tp=4"),
+        ({"tp": {"routed_expert": 2}, "model_pcp": 2}, "requires dp=1, pcp=1"),
+        ({"pcp": {"routed_expert": 2}}, "Use -tp.routed_expert"),
     ],
 )
 def test_parallel_group_sizes_validation(sizes, error):

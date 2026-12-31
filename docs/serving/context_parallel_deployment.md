@@ -148,6 +148,7 @@ Parallelism groups let layers split work differently on the same GPUs. A flag su
 ```text
 model
 ├── q_proj
+├── routed_expert
 └── attention
     └── indexer
 ```
@@ -155,6 +156,8 @@ model
 Each group inherits the settings it shares with its parent. An explicit size on the child takes precedence. For example, the indexer inherits attention's KV cache sharding unless you set `-dcp.indexer`. Draft models use their own settings.
 
 `-pcp.attention` splits the model's TP ranks, so `tp.attention × pcp.attention = tp`. Setting either one also sets the other.
+
+`-tp.routed_expert N` lets only `N` of the TP ranks share each routed expert, so every rank holds fewer but wider experts for the same memory. It suits prefill-only servers, because decode steps can get slower. It needs ROCm with AITER's MoE kernels, and does not combine with DP, PCP, or expert parallelism.
 
 Support for group overrides depends on the model and attention backend. Startup fails if no layer uses an override, or logs a warning with pipeline parallelism. A backend that cannot split a step by token, or gains nothing from it, ignores `-pcp.attention`.
 
@@ -165,6 +168,7 @@ Support for group overrides depends on the model and attention backend. Startup 
 | `-tp 4 -dcp 2 -tp.q_proj 2` | Replicate query heads across each pair of DCP ranks. |
 | `-tp 4 -pcp.attention 2` | Split prefill tokens across pairs of ranks during attention. |
 | `-tp 8 -tp.attention 2 -pcp.attention 4` | Run attention as TP 2 × PCP 4 on the model's eight TP ranks. |
+| `-tp 8 -tp.routed_expert 4` | Split the routed experts into two sets, each shared by four ranks. |
 | `-tp 4 -pcp.q_proj 4` | Split prefill tokens across four ranks starting at the query projection. |
 
 ## CLI options

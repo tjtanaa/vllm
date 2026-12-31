@@ -719,6 +719,11 @@ class FusedMoEExperts(ABC):
                 f"parallel config {moe_config.moe_parallel_config}"
             )
         elif (
+            moe_config.moe_parallel_config.splits_experts_in_tp
+            and not cls.consumes_expert_mask
+        ):
+            return False, _make_reason("experts split over TP subgroups")
+        elif (
             moe_config.has_hash_routing
             and cls.is_monolithic()
             and not cls._supports_hash_routing()
